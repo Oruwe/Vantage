@@ -242,7 +242,7 @@ def replica_status(
             model=cfg.embeddings.model,
             endpoint=cfg.embeddings.endpoint,
         ) if cfg.qdrant.enabled else None
-        store = ReceivedStore(qdrant_url=cfg.qdrant.url, embedder=embedder)
+        store = ReceivedStore(qdrant_url=cfg.qdrant.url, embedder=embedder, enabled=cfg.qdrant.enabled)
 
         typer.echo(f"  {'NAME':<22} {'DEVELOPER ID':<36} ARTIFACTS  LAST RECEIVED")
         typer.echo("  " + "─" * 80)
@@ -299,7 +299,7 @@ def replica_query(
         endpoint=cfg.embeddings.endpoint,
     ) if cfg.qdrant.enabled else None
 
-    store = ReceivedStore(qdrant_url=cfg.qdrant.url, embedder=embedder)
+    store = ReceivedStore(qdrant_url=cfg.qdrant.url, embedder=embedder, enabled=cfg.qdrant.enabled)
 
     # Build LLM wrapper the same way app.py does
     llm = None
@@ -440,7 +440,7 @@ def backup(
         model=cfg.embeddings.model,
         endpoint=cfg.embeddings.endpoint,
     ) if cfg.qdrant.enabled else None
-    received_store = ReceivedStore(qdrant_url=cfg.qdrant.url, embedder=embedder)
+    received_store = ReceivedStore(qdrant_url=cfg.qdrant.url, embedder=embedder, enabled=cfg.qdrant.enabled)
 
     archive_path = backup_all(
         sqlite_db=cfg.config_dir / "chat_memory.db",
@@ -478,7 +478,7 @@ def restore(
         model=cfg.embeddings.model,
         endpoint=cfg.embeddings.endpoint,
     ) if cfg.qdrant.enabled else None
-    received_store = ReceivedStore(qdrant_url=cfg.qdrant.url, embedder=embedder)
+    received_store = ReceivedStore(qdrant_url=cfg.qdrant.url, embedder=embedder, enabled=cfg.qdrant.enabled)
 
     restore_all(
         source=src,

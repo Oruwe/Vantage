@@ -1,7 +1,8 @@
 'use strict';
 
-import { S, h, api, toast } from './core.js';
+import { S, h, api } from './core.js';
 import { showModal, closeModal } from './components/modal.js';
+import { toast } from './components/toasts.js';
 
 /* ══ Developer Management ════════════════════════════════════════════════ */
 
@@ -95,3 +96,32 @@ export let probeOnlineDevelopers = () => {};
 export let renderOverview = () => {};
 export let swRenderStage = () => {};
 export let loadDev = () => {};
+
+// Auto/manual refresh functions
+export async function manualRefresh() {
+  await loadAll();
+  probeOnlineDevelopers();
+  if (S.view === 'overview') renderOverview();
+  else if (S.view === 'swarm') swRenderStage();
+  else if (S.view !== 'overview') loadDev(S.view);
+}
+
+export async function autoRefresh() {
+  // Silent background refresh - don't re-render unless on overview
+  await loadAll();
+  probeOnlineDevelopers();
+  if (S.view === 'overview') renderOverview();
+}
+
+export function updateLiveBadge() {
+  const badge = document.getElementById('live-badge');
+  const txt = document.getElementById('live-txt');
+  if (!badge || !txt) return;
+  const count = S.status?.online_devs?.length || 0;
+  if (count > 0) {
+    badge.hidden = false;
+    txt.textContent = `${count} online`;
+  } else {
+    badge.hidden = true;
+  }
+}

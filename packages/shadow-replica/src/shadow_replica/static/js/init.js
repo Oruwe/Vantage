@@ -1,7 +1,8 @@
 'use strict';
 
-import { S, api, logout, startRing, autoRefresh, manualRefresh, probeOnlineDevelopers, loadAll, updateLiveBadge } from './core.js';
+import { S, api, logout, startRing } from './core.js';
 import { nav, renderSidebar, fillDevSel, loadDev, openAgentFloat } from './nav.js';
+import { autoRefresh, manualRefresh, probeOnlineDevelopers, loadAll, updateLiveBadge } from './dev-management.js';
 import { renderOverview } from './views/overview.js';
 import { renderInsights, renderActivity } from './views/insights.js';
 import { renderPerf } from './views/performance.js';
@@ -9,7 +10,8 @@ import { renderWiretap } from './views/wiretap.js';
 import { renderSwarm } from './views/swarm.js';
 import { openProbeModal } from './views/probe.js';
 import { removeDev, refreshAfterDevChange } from './dev-management.js';
-import { openAddDev, openAddRepo, submitAddRepo, reposLoad } from './repos.js';
+import { openAddDev } from './dev-management.js';
+import { openAddRepo, submitAddRepo, reposLoad } from './repos.js';
 import { showModal, closeModal } from './components/modal.js';
 import { openQuery, closeQuery, qKey, sendQ } from './components/query.js';
 import { toast } from './components/toasts.js';

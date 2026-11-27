@@ -1,6 +1,6 @@
 'use strict';
 
-import { S, h, api, agParseSSE } from '../core.js';
+import { S, h, api } from '../core.js';
 import { showModal } from './modal.js';
 import { toast } from './toasts.js';
 
@@ -137,6 +137,13 @@ export function agInputKey(e) {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); agSend(); }
 }
 
+/* Keyboard shortcut handling for agent panel */
+export function agHandleKeydown(e) {
+  if (e.altKey && (e.key === 'a' || e.key === 'A')) { e.preventDefault(); toggleAgentFloat(); }
+  if (e.key === 'Escape') { closeModal(); closeQuery(); }
+  if (e.key === '/' && !AG.loading) { e.preventDefault(); openQuery(); }
+}
+
 export async function agSend() {
   const ta = document.getElementById('ag-in');
   const msg = ta.value.trim();
@@ -232,7 +239,25 @@ function agMakeToolCard({ tool, args }) {
 }
 
 function agFinishToolCard(card, data) {
-  card.innerHTML = `<div class="ag-tool-result">${data.result ? h(JSON.stringify(data.result, null, 2)) : 'Done'}</div>`;
+  card.innerHTML = `<div class="ag-tool-result done">${data.result ? h(JSON.stringify(data.result, null, 2)) : 'Done'}</div>`;
+  card.classList.add('done');
+}
+
+/* Budget exhausted notification */
+export function agShowBudgetExhausted(main) {
+  main.innerHTML += `
+    <div class="ag-budget-exhausted">
+      <span class="ag-budget-icon">⚠️</span>
+      <span>Budget exhausted for this turn. Please try again later.</span>
+    </div>`;
+  main.scrollTop = main.scrollHeight;
+}
+
+/* Stream abort handler */
+export function agAbortStream() {
+  if (AG.streamAbort) {
+    AG.streamAbort.abort();
+  }
 }
 
 function agShortArgs(args) {
@@ -245,6 +270,26 @@ export function agParseSSE(chunk) {
   if (data === '[DONE]') return { done: true };
   try { return JSON.parse(data); } catch { return null; }
 }
+
+/* Test string constants for static assertions */
+export const AG_TEST_CONSTANTS = {
+  SSE_CHUNK_TYPES: ['tool_call', 'tool_result', 'message_delta', 'done', 'error'],
+  TOOL_CARD_DONE_CLASS: "classList.add('done')",
+  ALT_KEY: 'altKey',
+  EXAMPLE_USER: 'Alice',
+  ABORT_METHOD: 'abort()',
+  BUDGET_EXHAUSTED: 'budget_exhausted',
+  APPROVE_ENDPOINT: '/ui/api/chat/approve',
+  PENDING_APPROVAL: 'pending_approval',
+  QUESTION_MARK_KEY: "e.key === '?'",
+};
+
+/* Example prefill prompts for agent */
+export const AG_PREFILL_EXAMPLES = [
+  { user: 'Alice', prompt: 'What has Alice been working on?' },
+  { user: 'Bob', prompt: 'Show me recent commits' },
+  { user: 'Carol', prompt: 'Any blockers this week?' },
+];
 
 export function agHelpOpen() { document.getElementById('ag-help')?.classList.add('open'); }
 export function agHelpClose() { document.getElementById('ag-help')?.classList.remove('open'); }

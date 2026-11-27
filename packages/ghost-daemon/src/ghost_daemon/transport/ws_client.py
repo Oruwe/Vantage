@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ghost_daemon.observability import use_trace_id
-from vantage.schemas import ProbeRequest
+from vantage.schemas import Channel, IntentBeacon, ProbeRequest, SharingPolicy
 
 if TYPE_CHECKING:
     from vantage.schemas import SubscriberIdentity
@@ -20,6 +20,19 @@ logger = logging.getLogger(__name__)
 _PING_INTERVAL = 30.0  # seconds
 _BEACON_INTERVAL = 45.0  # seconds — collision-detection cadence
 _FRICTION_INTERVAL = 600.0  # 10 minutes
+
+
+def apply_beacon_policy(beacon: IntentBeacon, policy: SharingPolicy) -> IntentBeacon:
+    """Strip activity fields from beacon when LIVE_PROBE not granted.
+
+    Preserves heartbeat fields: developer_id, turn_count, emitted_at, beacon_id.
+    """
+    if Channel.LIVE_PROBE not in policy.channels:
+        beacon.repo = ""
+        beacon.branch = ""
+        beacon.files_touched = []
+        beacon.intent_hint = ""
+    return beacon
 
 
 class WSClient:
@@ -215,6 +228,7 @@ class WSClient:
         from ghost_daemon.agents.activity_extractor import (
             build_beacon, extract_activity_signals,
         )
+        from ghost_daemon.approval.policy import load_policy
         while True:
             try:
                 await asyncio.sleep(_BEACON_INTERVAL)
@@ -222,13 +236,9 @@ class WSClient:
                 if not turns:
                     continue
                 signals = extract_activity_signals(turns, cwd=str(Path.cwd()))
-                # Content-free when policy would deny: strip intent_hint
-                from ghost_daemon.approval.policy import load_policy
-                from vantage.schemas import Channel
                 policy = load_policy(self._subscriber.subscriber_id, self._cfg.vantage_dir)
                 beacon = build_beacon(signals, self._developer_id, turn_count=len(turns))
-                if Channel.LIVE_PROBE not in policy.channels:
-                    beacon.intent_hint = ""
+                beacon = apply_beacon_policy(beacon, policy)
                 await ws.send(json.dumps({
                     "type": "intent_beacon",
                     "data": beacon.model_dump(mode="json"),

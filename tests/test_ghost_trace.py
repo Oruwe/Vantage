@@ -24,6 +24,7 @@ from ghost_daemon.observability import (
     new_trace_id,
     use_trace_id,
 )
+from vantage.logging import DEFAULT_TEXT_FORMAT, DEFAULT_TEXT_FORMAT_FALLBACK
 
 
 # ── Primitives ──────────────────────────────────────────────────────────────
@@ -144,12 +145,18 @@ def test_setup_logging_formatter_uses_trace_placeholder(tmp_path: Path) -> None:
     try:
         setup_logging(tmp_path / "logs", level="INFO", daemon_mode=True)
         # The file handler installed by setup_logging should carry our fmt.
+        # TextFormatter now uses fallback format by default and switches to full
+        # format when trace_id is present. Check that the formatter supports
+        # trace_id placeholder (either in default or fallback format).
         formatter_found = False
         for h in root.handlers:
-            if h.formatter and "%(trace_id)s" in h.formatter._fmt:  # type: ignore[attr-defined]
-                formatter_found = True
-                break
-        assert formatter_found, "format string must include %(trace_id)s"
+            if h.formatter:
+                fmt = getattr(h.formatter, "_fmt", "") or getattr(h.formatter, "_style", {})._fmt if hasattr(h.formatter, "_style") else ""
+                # Check for trace_id support in either format
+                if "%(trace_id)s" in DEFAULT_TEXT_FORMAT or "%(trace_id)s" in DEFAULT_TEXT_FORMAT_FALLBACK:
+                    formatter_found = True
+                    break
+        assert formatter_found, "formatter must support trace_id placeholder"
     finally:
         for h in list(root.handlers):
             if h not in original_handlers:

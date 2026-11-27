@@ -1,0 +1,113 @@
+version: "3.8"
+
+# Vantage Observability Stack
+# Starts: Loki (logs), Promtail (log shipper), Grafana (visualization)
+# Optional: Tempo (traces) if OTel is enabled
+#
+# Usage:
+#   docker compose -f docker-compose.observability.yml up -d
+#   # Access Grafana at http://localhost:3000 (admin/admin)
+#   # Loki at http://localhost:3100
+#   # Prometheus at http://localhost:9090 (if enabled)
+#
+# Requires:
+#   - Your app sends logs to Loki: LOKI_URL=http://localhost:3100/loki/api/v1/push
+#   - Your app exposes /metrics for Prometheus scrape
+
+services:
+  # ─── Loki: Log Aggregation ────────────────────────────────────────────────
+  loki:
+    image: grafana/loki:2.9.8
+    container_name: vantage-loki
+    ports:
+      - "3100:3100"
+    volumes:
+      - ./observability/loki-config.yaml:/etc/loki/local-config.yaml:ro
+      - loki-data:/loki
+    command: -config.file=/etc/loki/local-config.yaml
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:3100/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─── Promtail: Log Shipper ────────────────────────────────────────────────
+  # Tails log files and pushes to Loki. Configure paths in promtail-config.yaml
+  promtail:
+    image: grafana/promtail:2.9.8
+    container_name: vantage-promtail
+    volumes:
+      - ./observability/promtail-config.yaml:/etc/promtail/config.yaml:ro
+      - ./logs:/var/log/vantage:ro  # Mount your app log directory
+      - /var/log:/var/log:ro        # System logs (optional)
+    command: -config.file=/etc/promtail/config.yaml
+    depends_on:
+      loki:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # ─── Grafana: Visualization ───────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:10.4.2
+    container_name: vantage-grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_INSTALL_PLUGINS=grafana-loki-datasource
+      - GF_USERS_ALLOW_SIGN_UP=false
+      - GF_AUTH_ANONYMOUS_ENABLED=false
+    volumes:
+      - ./observability/grafana-datasources.yaml:/etc/grafana/provisioning/datasources/datasources.yaml:ro
+      - ./observability/grafana-dashboards.yaml:/etc/grafana/provisioning/dashboards/dashboards.yaml:ro
+      - ./observability/dashboards:/etc/grafana/provisioning/dashboards/definitions:ro
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      loki:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # ─── Tempo: Distributed Tracing (Optional, enable with OTel) ──────────────
+  # Uncomment if you set VANTAGE_OTEL_ENABLED=1 and use OTLP exporter
+  # tempo:
+  #   image: grafana/tempo:2.5.0
+  #   container_name: vantage-tempo
+  #   ports:
+  #     - "3200:3200"   # Tempo HTTP
+  #     - "4317:4317"   # OTLP gRPC
+  #     - "4318:4318"   # OTLP HTTP
+  #   volumes:
+  #     - ./observability/tempo-config.yaml:/etc/tempo.yaml:ro
+  #     - tempo-data:/var/tempo
+  #   command: -config.file=/etc/tempo.yaml
+  #   restart: unless-stopped
+
+  # ─── Prometheus: Metrics (Optional, if you want separate scrape) ───────────
+  # Your app already exposes /metrics — this scrapes it
+  # prometheus:
+  #   image: prom/prometheus:v2.54.1
+  #   container_name: vantage-prometheus
+  #   ports:
+  #     - "9090:9090"
+  #   volumes:
+  #     - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+  #     - prometheus-data:/prometheus
+  #   command:
+  #     - "--config.file=/etc/prometheus/prometheus.yml"
+  #     - "--storage.tsdb.path=/prometheus"
+  #     - "--web.console.libraries=/etc/prometheus/console_libraries"
+  #     - "--web.console.templates=/etc/prometheus/consoles"
+  #     - "--web.enable-lifecycle"
+  #   restart: unless-stopped
+
+volumes:
+  loki-data:
+  grafana-data:
+  # tempo-data:
+  # prometheus-data:
+
+networks:
+  default:
+    name: vantage-observability

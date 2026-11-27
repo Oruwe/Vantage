@@ -40,6 +40,8 @@ class ReceivedStore:
     whatever arrived before the outage.
 
     Semantic search is available via `semantic_search()` when Qdrant is up.
+
+    Uses a shared QdrantClient with HTTP connection pooling for efficiency.
     """
 
     def __init__(
@@ -47,6 +49,8 @@ class ReceivedStore:
         qdrant_url: str = "http://localhost:6333",
         embedder: "Embedder | None" = None,
         migrate_on_startup: bool = True,
+        enabled: bool = True,
+        pool_size: int = 10,
     ) -> None:
         self._url = qdrant_url
         self._embedder = embedder
@@ -54,7 +58,10 @@ class ReceivedStore:
         self._qdrant_ok = False
         self._fallback: list[ReceivedArtifactRow] = []
         self._migrate_on_startup = migrate_on_startup
-        self._ensure_client()
+        self._enabled = enabled
+        self._pool_size = pool_size
+        if enabled:
+            self._ensure_client()
 
     # ── Connection ─────────────────────────────────────────────────────────────
 
@@ -63,8 +70,15 @@ class ReceivedStore:
             return True
         try:
             from qdrant_client import QdrantClient
+            import httpx
 
-            client = QdrantClient(url=self._url, timeout=5)
+            # Use HTTP connection pooling for better performance
+            limits = httpx.Limits(max_connections=self._pool_size, max_keepalive_connections=self._pool_size)
+            client = QdrantClient(
+                url=self._url,
+                timeout=5,
+                http_client=httpx.AsyncClient(limits=limits) if hasattr(httpx, 'AsyncClient') else None,
+            )
             self._client = client
             self._qdrant_ok = True
 

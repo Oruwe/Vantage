@@ -1,0 +1,148 @@
+# Promtail Configuration
+# Tails log files and ships to Loki
+# https://grafana.com/docs/loki/latest/clients/promtail/configuration/
+
+server:
+  http_listen_port: 9080
+  grpc_listen_port: 0
+  log_level: info
+
+positions:
+  filename: /tmp/positions.yaml
+
+clients:
+  - url: http://loki:3100/loki/api/v1/push
+    batchwait: 1s
+    batchsize: 102400
+    timeout: 10s
+
+scrape_configs:
+  # ─── Vantage Application Logs ────────────────────────────────────────────
+  - job_name: vantage-app
+    static_configs:
+      - targets:
+          - localhost
+        labels:
+          job: vantage
+          component: app
+          __path__: /var/log/vantage/*.log
+    pipeline_stages:
+      # Parse JSON logs from vantage.logging.JsonFormatter
+      - json:
+          expressions:
+            timestamp:
+            level:
+            logger:
+            message:
+            trace_id:
+            # Extract extra fields
+            extra:
+      # Map parsed fields to Loki labels
+      - labels:
+          level:
+          logger:
+          trace_id:
+      # Set timestamp from parsed field
+      - timestamp:
+          source: timestamp
+          format: RFC3339Nano
+      # Default timestamp if parsing fails
+      - timestamp:
+          fallback: now
+
+  # ─── Ghost Daemon Logs (if separate) ─────────────────────────────────────
+  - job_name: vantage-ghost
+    static_configs:
+      - targets:
+          - localhost
+        labels:
+          job: vantage
+          component: ghost-daemon
+          __path__: /var/log/vantage/ghost/*.log
+    pipeline_stages:
+      - json:
+          expressions:
+            timestamp:
+            level:
+            logger:
+            message:
+            trace_id:
+            extra:
+      - labels:
+          level:
+          logger:
+          trace_id:
+      - timestamp:
+          source: timestamp
+          format: RFC3339Nano
+      - timestamp:
+          fallback: now
+
+  # ─── Shadow Replica Logs (if separate) ───────────────────────────────────
+  - job_name: vantage-replica
+    static_configs:
+      - targets:
+          - localhost
+        labels:
+          job: vantage
+          component: shadow-replica
+          __path__: /var/log/vantage/replica/*.log
+    pipeline_stages:
+      - json:
+          expressions:
+            timestamp:
+            level:
+            logger:
+            message:
+            trace_id:
+            extra:
+      - labels:
+          level:
+          logger:
+          trace_id:
+      - timestamp:
+          source: timestamp
+          format: RFC3339Nano
+      - timestamp:
+          fallback: now
+
+  # ─── System Logs (Optional) ──────────────────────────────────────────────
+  - job_name: systemd
+    static_configs:
+      - targets:
+          - localhost
+        labels:
+          job: systemd
+          __path__: /var/log/journal/*.log
+    pipeline_stages:
+      - json:
+          expressions:
+            MESSAGE:
+            PRIORITY:
+            _SYSTEMD_UNIT:
+      - labels:
+          unit: _SYSTEMD_UNIT
+          priority: PRIORITY
+      - timestamp:
+          source: __REALTIME_TIMESTAMP
+          format: unix
+
+  # ─── Docker Container Logs (Optional) ────────────────────────────────────
+  - job_name: docker
+    static_configs:
+      - targets:
+          - localhost
+        labels:
+          job: docker
+          __path__: /var/lib/docker/containers/*/*-json.log
+    pipeline_stages:
+      - json:
+          expressions:
+            log:
+            stream:
+            time:
+      - labels:
+          stream:
+      - timestamp:
+          source: time
+          format: RFC3339Nano

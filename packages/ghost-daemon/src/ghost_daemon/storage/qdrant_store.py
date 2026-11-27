@@ -24,10 +24,18 @@ class QdrantStore:
       vantage_approved   — Fully approved artifacts (historical context for agents)
 
     Both degrade gracefully: if Qdrant is unavailable all operations are no-ops.
+
+    Uses a shared QdrantClient with HTTP connection pooling for efficiency.
     """
 
-    def __init__(self, url: str = "http://localhost:6333", migrate_on_startup: bool = True) -> None:
+    def __init__(
+        self,
+        url: str = "http://localhost:6333",
+        migrate_on_startup: bool = True,
+        pool_size: int = 10,
+    ) -> None:
         self._url = url
+        self._pool_size = pool_size
         self._client: object | None = None
         self._migrate_on_startup = migrate_on_startup
 
@@ -38,8 +46,15 @@ class QdrantStore:
             return True
         try:
             from qdrant_client import QdrantClient
+            import httpx
 
-            client = QdrantClient(url=self._url, timeout=5)
+            # Use HTTP connection pooling for better performance
+            limits = httpx.Limits(max_connections=self._pool_size, max_keepalive_connections=self._pool_size)
+            client = QdrantClient(
+                url=self._url,
+                timeout=5,
+                http_client=httpx.AsyncClient(limits=limits) if hasattr(httpx, 'AsyncClient') else None,
+            )
             self._client = client
 
             # Ensure collections exist and are at correct version

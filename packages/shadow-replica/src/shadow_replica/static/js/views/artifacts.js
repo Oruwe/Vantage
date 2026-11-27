@@ -1,7 +1,8 @@
 'use strict';
 
-import { h, chCfg, badge, ago, fmt, copyToClipboard } from '../core.js';
+import { h, chCfg, badge, ago, fmt } from '../core.js';
 import { showModal, closeModal } from '../components/modal.js';
+import { copyToClipboard } from '../repos.js';
 
 /* ══ Artifacts ═════════════════════════════════════════════════════════ */
 export function showArtifact(item) {

@@ -485,13 +485,24 @@ def test_approve_endpoint_e2e(replica_tmp, monkeypatch, tmp_path):
 # ── UI static assertions ───────────────────────────────────────────────────
 
 _STATIC = Path(__file__).resolve().parents[1] / "packages" / "shadow-replica" / "src" / "shadow_replica" / "static"
+_JS_DIR = _STATIC / "js"
+
+
+def _read_js_modules() -> str:
+    parts = []
+    for js_file in sorted(_JS_DIR.rglob("*.js")):
+        try:
+            parts.append(js_file.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return "\n".join(parts)
 
 
 def _combined_static() -> str:
     return (
         (_STATIC / "index.html").read_text(encoding="utf-8")
         + "\n"
-        + (_STATIC / "app.js").read_text(encoding="utf-8")
+        + _read_js_modules()
         + "\n"
         + (_STATIC / "app.css").read_text(encoding="utf-8")
     )
@@ -501,9 +512,9 @@ def test_ui_has_approval_controls():
     html = _combined_static()
     assert "agAddConfirmControls" in html
     assert "agResolveApproval" in html
-    # Buttons visible to the manager
-    assert "ag-btn-approve" in html
-    assert "ag-btn-deny" in html
+    # Buttons visible to the manager (modular uses data-action attributes)
+    assert 'data-action="approve"' in html
+    assert 'data-action="deny"' in html
     # Resume path hits the correct endpoint
     assert "/ui/api/chat/approve" in html
     # The paused branch is explicitly handled

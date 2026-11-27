@@ -1,7 +1,8 @@
 'use strict';
 
-import { S, h, api, toast } from './core.js';
+import { S, h, api } from './core.js';
 import { showModal, closeModal } from './components/modal.js';
+import { toast } from './components/toasts.js';
 
 /* ══ Repositories (GitHub webhook config) ══════════════════════════════════ */
 

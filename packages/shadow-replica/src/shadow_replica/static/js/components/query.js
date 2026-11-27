@@ -1,7 +1,8 @@
 'use strict';
 
-import { S, api, h, copyToClipboard } from '../core.js';
+import { S, api, h } from '../core.js';
 import { closeModal } from './modal.js';
+import { copyToClipboard } from '../repos.js';
 
 /* ══ Query Panel ═════════════════════════════════════════════════════════ */
 export function openQuery() {

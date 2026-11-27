@@ -4,6 +4,7 @@ Provides:
 - JSON log formatter with trace_id, span_id, and standard fields
 - Configurable via environment variables
 - Automatic trace_id injection via RequestIdLogFilter
+- Optional Loki log aggregation (set LOKI_URL)
 - Works for both ghost-daemon and shadow-replica
 
 Environment variables:
@@ -12,6 +13,10 @@ Environment variables:
 - VANTAGE_LOG_FILE: path to log file (optional, enables file rotation)
 - VANTAGE_LOG_MAX_BYTES: max file size before rotation (default: 10MB)
 - VANTAGE_LOG_BACKUP_COUNT: number of rotated files to keep (default: 5)
+- LOKI_URL: Loki push endpoint (e.g., http://loki:3100/loki/api/v1/push)
+- LOKI_LABELS: comma-separated key=value labels (e.g., "service=vantage,env=prod")
+- LOKI_BATCH_SIZE: max log lines per batch (default: 100)
+- LOKI_TIMEOUT: request timeout seconds (default: 10)
 """
 from __future__ import annotations
 
@@ -27,6 +32,7 @@ from typing import Any, Optional
 
 # Default log format for text mode
 DEFAULT_TEXT_FORMAT = "%(asctime)s %(levelname)-8s %(name)s [trace=%(trace_id)s] %(message)s"
+DEFAULT_TEXT_FORMAT_FALLBACK = "%(asctime)s %(levelname)-8s %(name)s %(message)s"
 DEFAULT_DATE_FORMAT = "%Y-%m-%dT%H:%M:%S"
 
 
@@ -82,7 +88,19 @@ class TextFormatter(logging.Formatter):
     """Text log formatter with trace_id support."""
 
     def __init__(self, fmt: str = DEFAULT_TEXT_FORMAT, datefmt: str = DEFAULT_DATE_FORMAT):
-        super().__init__(fmt=fmt, datefmt=datefmt)
+        # Use fallback format by default; trace_id will be added by filter if present
+        super().__init__(fmt=DEFAULT_TEXT_FORMAT_FALLBACK, datefmt=datefmt)
+
+    def format(self, record: logging.LogRecord) -> str:
+        # If trace_id is present and not default, use the full format
+        if hasattr(record, "trace_id") and record.trace_id != "-":
+            old_fmt = self._style._fmt
+            self._style._fmt = DEFAULT_TEXT_FORMAT
+            try:
+                return super().format(record)
+            finally:
+                self._style._fmt = old_fmt
+        return super().format(record)
 
 
 def _parse_log_level(level: str) -> int:
@@ -96,6 +114,138 @@ def _get_formatter(fmt: str, datefmt: str = DEFAULT_DATE_FORMAT) -> logging.Form
         return JsonFormatter()
     # Use default text format when "text" or any non-json value
     return TextFormatter(fmt=DEFAULT_TEXT_FORMAT, datefmt=datefmt)
+
+
+def _create_loki_handler(formatter: logging.Formatter) -> Optional[logging.Handler]:
+    """Create a Loki handler if LOKI_URL is configured.
+
+    Uses a lightweight HTTP-based handler (no external deps).
+    """
+    import threading
+    import queue
+    import requests
+
+    loki_url = os.environ.get("LOKI_URL", "").strip()
+    if not loki_url:
+        return None
+
+    # Parse static labels
+    static_labels = {}
+    loki_labels = os.environ.get("LOKI_LABELS", "").strip()
+    if loki_labels:
+        for pair in loki_labels.split(","):
+            pair = pair.strip()
+            if "=" in pair:
+                k, v = pair.split("=", 1)
+                static_labels[k.strip()] = v.strip()
+
+    # Default service label
+    static_labels.setdefault("service", "vantage")
+
+    batch_size = int(os.environ.get("LOKI_BATCH_SIZE", "100"))
+    timeout = int(os.environ.get("LOKI_TIMEOUT", "10"))
+
+    class LokiHandler(logging.Handler):
+        """Minimal Loki HTTP handler with batching."""
+
+        def __init__(self):
+            super().__init__()
+            self._queue: queue.Queue[logging.LogRecord] = queue.Queue(maxsize=10000)
+            self._batch_size = batch_size
+            self._timeout = timeout
+            self._url = loki_url
+            self._static_labels = static_labels
+            self._session = requests.Session()
+            self._worker = threading.Thread(target=self._run, daemon=True)
+            self._worker.start()
+
+        def emit(self, record: logging.LogRecord) -> None:
+            try:
+                self._queue.put_nowait(record)
+            except queue.Full:
+                pass  # Drop if queue full (non-blocking)
+
+        def _run(self) -> None:
+            batch = []
+            while True:
+                try:
+                    # Wait for first record
+                    record = self._queue.get(timeout=1.0)
+                    batch.append(record)
+                    # Drain up to batch_size
+                    while len(batch) < self._batch_size:
+                        try:
+                            batch.append(self._queue.get_nowait())
+                        except queue.Empty:
+                            break
+                    self._flush(batch)
+                    batch.clear()
+                except queue.Empty:
+                    continue
+                except Exception:
+                    pass  # Never crash the worker
+
+        def _flush(self, records: list[logging.LogRecord]) -> None:
+            if not records:
+                return
+            # Build Loki push payload
+            streams = {}
+            for record in records:
+                # Format the log message
+                msg = self.format(record)
+                # Extract labels from record + static labels
+                labels = dict(self._static_labels)
+                labels["level"] = record.levelname
+                labels["logger"] = record.name
+                trace_id = getattr(record, "trace_id", "-")
+                if trace_id != "-":
+                    labels["trace_id"] = trace_id
+                # Add extra fields as labels if they're simple strings
+                for key, value in record.__dict__.items():
+                    if key not in {
+                        "name", "msg", "args", "created", "filename", "funcName",
+                        "levelname", "levelno", "lineno", "module", "msecs",
+                        "message", "pathname", "process", "processName",
+                        "relativeCreated", "thread", "threadName",
+                        "exc_info", "exc_text", "stack_info", "trace_id",
+                        "taskName",
+                    }:
+                        if isinstance(value, (str, int, float, bool)):
+                            labels[key] = str(value)
+                # Create stream key from labels
+                stream_key = ",".join(f'{k}="{v}"' for k, v in sorted(labels.items()))
+                if stream_key not in streams:
+                    streams[stream_key] = {"stream": labels, "values": []}
+                # Loki expects nanosecond timestamps
+                ts_ns = str(int(record.created * 1_000_000_000))
+                streams[stream_key]["values"].append([ts_ns, msg])
+
+            payload = {"streams": list(streams.values())}
+            try:
+                self._session.post(
+                    self._url,
+                    json=payload,
+                    timeout=self._timeout,
+                    headers={"Content-Type": "application/json"},
+                )
+            except Exception:
+                pass  # Silently drop on network error
+
+        def close(self) -> None:
+            # Flush remaining
+            records = []
+            while True:
+                try:
+                    records.append(self._queue.get_nowait())
+                except queue.Empty:
+                    break
+            if records:
+                self._flush(records)
+            super().close()
+
+    handler = LokiHandler()
+    handler.setFormatter(formatter)
+    return handler
 
 
 def setup_logging(
@@ -161,6 +311,11 @@ def setup_logging(
         )
         file_handler.setFormatter(formatter)
         root.addHandler(file_handler)
+
+    # Loki handler (if configured)
+    loki_handler = _create_loki_handler(formatter)
+    if loki_handler:
+        root.addHandler(loki_handler)
 
     # Extra handlers
     if extra_handlers:

@@ -228,6 +228,7 @@ def build_app(
     store = ReceivedStore(
         qdrant_url=cfg.qdrant.url,
         embedder=embedder,
+        enabled=cfg.qdrant.enabled,
     )
     bus = WiretapBus()
     collision = CollisionDetector()
@@ -259,7 +260,7 @@ def build_app(
     tool_ctx = ToolContext(store=store, hub=hub, cfg=cfg, agent=agent)
     manager_agent = build_manager_agent(tool_ctx, chat_memory, cfg, bus=bus)
 
-    app = FastAPI(title="Vantage Shadow Replica", docs_url="/docs", redoc_url=None)
+    app = FastAPI(title="Vantage Shadow Replica", docs_url="/docs", redoc_url=None, openapi_url="/openapi.json")
     # Store chat_memory on app.state for test fixture access
     app.state.chat_memory = chat_memory
     # Rate limiting — added first so it wraps everything.

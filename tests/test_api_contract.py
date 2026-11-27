@@ -132,8 +132,6 @@ REPLICA_ROUTES: frozenset[str] = frozenset({
 })
 
 GHOST_ROUTES: frozenset[str] = frozenset({
-    # Framework
-    "GET /openapi.json",
     # Local approval UI pages
     "GET /",
     "GET /draft/{draft_id}",

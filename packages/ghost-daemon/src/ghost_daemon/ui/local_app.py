@@ -70,7 +70,7 @@ def build_app(
     collisions: "CollisionPoller | None" = None,
     outbox: "PushOutbox | None" = None,
 ) -> FastAPI:
-    app = FastAPI(title="Vantage", docs_url=None, redoc_url=None)
+    app = FastAPI(title="Vantage", docs_url=None, redoc_url=None, openapi_url=None)
     install_local_guard(app, cfg.ui.bind_address)
 
     # Rate limiting for the local UI.

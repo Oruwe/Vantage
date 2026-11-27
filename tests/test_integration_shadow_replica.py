@@ -40,25 +40,19 @@ DEV_SUB_ID = "sub_alice"
 
 
 @pytest.fixture
-def client():
-    cfg = ReplicaConfig(
-        replica_id="integration-test",
+def client(make_replica_config, make_trusted_dev):
+    """TestClient with isolated replica config (temp config_dir)."""
+    cfg = make_replica_config(
         manager_token=MGR_TOKEN,
         trusted_devs=[
-            TrustedDev(
+            make_trusted_dev(
                 developer_id=DEV_ID,
                 name="Alice",
                 token_value=DEV_SUB_TOKEN,
                 subscriber_id=DEV_SUB_ID,
             ),
         ],
-        notifications=[],
-        # Point qdrant at a port that refuses connections *fast* — the
-        # ReceivedStore probe then fails immediately and falls back to the
-        # in-memory list instead of waiting out a 5s TCP timeout per test.
-        qdrant=QdrantConfig(enabled=False, url="http://127.0.0.1:1"),
-        embeddings=EmbeddingsConfig(provider="ollama", model="nomic", endpoint="http://127.0.0.1:1"),
-        llm=LLMConfig(provider=""),  # no LLM → deterministic fallbacks
+        qdrant_enabled=False,
     )
     app = build_app(cfg)
     with TestClient(app) as c:
