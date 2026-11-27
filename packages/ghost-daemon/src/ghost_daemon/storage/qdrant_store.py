@@ -26,9 +26,10 @@ class QdrantStore:
     Both degrade gracefully: if Qdrant is unavailable all operations are no-ops.
     """
 
-    def __init__(self, url: str = "http://localhost:6333") -> None:
+    def __init__(self, url: str = "http://localhost:6333", migrate_on_startup: bool = True) -> None:
         self._url = url
         self._client: object | None = None
+        self._migrate_on_startup = migrate_on_startup
 
     # ── Connection ─────────────────────────────────────────────────────────────
 
@@ -37,17 +38,18 @@ class QdrantStore:
             return True
         try:
             from qdrant_client import QdrantClient
-            from qdrant_client.models import Distance, VectorParams
 
             client = QdrantClient(url=self._url, timeout=5)
-            existing = {c.name for c in client.get_collections().collections}
-            for col in (_COL_SUMMARIES, _COL_APPROVED):
-                if col not in existing:
-                    client.create_collection(
-                        collection_name=col,
-                        vectors_config=VectorParams(size=_VECTOR_SIZE, distance=Distance.COSINE),
-                    )
             self._client = client
+
+            # Ensure collections exist and are at correct version
+            if self._migrate_on_startup:
+                from vantage.qdrant_versioning import ensure_collections
+                results = ensure_collections(client, [_COL_SUMMARIES, _COL_APPROVED])
+                if not all(results.values()):
+                    logger.warning("One or more collections failed migration: %s", results)
+                    return False
+
             return True
         except Exception as exc:
             logger.warning("Qdrant unavailable (%s) — vector ops skipped", exc)

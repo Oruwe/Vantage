@@ -14,7 +14,6 @@ if TYPE_CHECKING:
     from ghost_daemon.agents.discovery_agent import DiscoveryAgent
     from ghost_daemon.agents.probe_agent import ProbeAgent
     from ghost_daemon.config import Config
-    from ghost_daemon.watchers.session_tail import SessionTailer
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +41,7 @@ class WSClient:
         machine_id: str,
         probe_agent: "ProbeAgent",
         discovery_agent: "DiscoveryAgent | None" = None,
-        tailer: "SessionTailer | None" = None,
+        turn_collector=None,  # Callable[[int], Awaitable[list[Turn]]]
         cfg: "Config | None" = None,
         on_connect=None,
         on_disconnect=None,
@@ -52,7 +51,7 @@ class WSClient:
         self._machine_id = machine_id
         self._probe_agent = probe_agent
         self._discovery_agent = discovery_agent
-        self._tailer = tailer
+        self._turn_collector = turn_collector
         self._cfg = cfg
         self._running = False
         self._on_connect = on_connect
@@ -262,26 +261,14 @@ class WSClient:
                 logger.debug("Friction loop blip: %s", exc)
 
     async def _quick_tail(self, limit: int = 10) -> list:
-        """Grab the N newest turns across the configured session dirs."""
-        if self._cfg is None or self._tailer is None:
+        """Grab the N newest turns across all configured session sources."""
+        if self._cfg is None or self._turn_collector is None:
             return []
-        raw = []
-        for session_dir in self._cfg.resolved_session_dirs:
-            jsonl_files = sorted(
-                session_dir.rglob("*.jsonl"),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
-            for jsonl in jsonl_files[:3]:
-                try:
-                    raw.extend(await self._tailer.tail_recent(jsonl, n=limit))
-                    if len(raw) >= limit:
-                        break
-                except Exception:
-                    continue
-            if len(raw) >= limit:
-                break
-        return raw[:limit]
+        try:
+            all_turns = await self._turn_collector(limit_per_source=limit)
+            return all_turns[:limit]
+        except Exception:
+            return []
 
     @staticmethod
     def _minutes_since_commit() -> int:

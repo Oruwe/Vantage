@@ -15,7 +15,6 @@ from ghost_daemon.insights import EditDiffStore, render_system_suffix, select_ex
 from ghost_daemon.models.registry import LLMProvider
 from ghost_daemon.redaction.scrubber import scrub
 from ghost_daemon.watchers.project_map import ProjectMap
-from ghost_daemon.watchers.session_tail import SessionTailer
 
 logger = logging.getLogger(__name__)
 
@@ -52,13 +51,13 @@ class StandupAgent:
         cfg: Config,
         llm: LLMProvider,
         project_map: ProjectMap,
-        tailer: SessionTailer,
+        turn_collector,  # Callable[[int], Awaitable[list[Turn]]]
         edits: EditDiffStore | None = None,
     ) -> None:
         self._cfg = cfg
         self._llm = llm
         self._project_map = project_map
-        self._tailer = tailer
+        self._turn_collector = turn_collector
         self._edits = edits
         self._graph = self._build()
 
@@ -97,23 +96,20 @@ class StandupAgent:
 
         self._project_map.refresh()
 
-        raw_turns: list[dict] = []
-        for session_dir in self._cfg.resolved_session_dirs:
-            for jsonl in session_dir.rglob("*.jsonl"):
-                try:
-                    turns = await self._tailer.tail_recent(jsonl, n=40)
-                except Exception:
-                    continue
-                in_window = [
-                    t for t in turns
-                    if t.timestamp is None
-                    or (
-                        period_start.replace(tzinfo=None)
-                        <= t.timestamp.replace(tzinfo=None)
-                        <= period_end.replace(tzinfo=None)
-                    )
-                ]
-                raw_turns.extend(t.model_dump() for t in in_window)
+        # Collect turns from all sources
+        all_turns = await self._turn_collector(limit_per_source=40)
+
+        # Filter turns by time window
+        in_window = [
+            t for t in all_turns
+            if t.timestamp is None
+            or (
+                period_start.replace(tzinfo=None)
+                <= t.timestamp.replace(tzinfo=None)
+                <= period_end.replace(tzinfo=None)
+            )
+        ]
+        raw_turns = [t.model_dump() for t in in_window]
 
         git_activity = _collect_git_activity(period_start, self._cfg)
         return {"raw_turns": raw_turns, "git_activity": git_activity}

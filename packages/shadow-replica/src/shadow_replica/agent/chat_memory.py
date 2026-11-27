@@ -16,6 +16,8 @@ from pathlib import Path
 
 from vantage.schemas import ChatConversation, ChatTurn
 
+from shadow_replica.storage.migrations import migrate
+
 _MAX_TURNS_PER_CONVO = 50
 _MAX_CONVOS_PER_MANAGER = 10
 
@@ -34,13 +36,28 @@ class ChatMemory:
         self._path = Path(db_path)
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        # Run migrations (idempotent) before any schema operations.
+        migrate(self._path)
         self._init_schema()
+
+    def close(self) -> None:
+        """Close any open resources and force WAL checkpoint to release file locks on Windows."""
+        # Connections are opened and closed per-operation in _conn().
+        # But on Windows, the file may remain locked briefly. Force a checkpoint.
+        try:
+            conn = sqlite3.connect(str(self._path), isolation_level=None, timeout=5)
+            conn.execute("PRAGMA wal_checkpoint(RESTART);")
+            conn.close()
+        except Exception:
+            pass
 
     @contextlib.contextmanager
     def _conn(self):
         conn = sqlite3.connect(str(self._path), isolation_level=None, timeout=5)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
+        # Disable WAL mode to avoid Windows file locking issues during test cleanup.
+        conn.execute("PRAGMA journal_mode = DELETE;")
         try:
             yield conn
         finally:
@@ -59,7 +76,8 @@ class ChatMemory:
                     title TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     last_turn_at TEXT NOT NULL,
-                    turn_count INTEGER NOT NULL DEFAULT 0
+                    turn_count INTEGER NOT NULL DEFAULT 0,
+                    model_used TEXT NOT NULL DEFAULT 'unknown'
                 );
                 CREATE INDEX IF NOT EXISTS idx_conv_mgr ON conversations(manager_token_hash, last_turn_at DESC);
 
@@ -99,16 +117,18 @@ class ChatMemory:
             convo = ChatConversation(
                 manager_token_hash=manager_token_hash,
                 title=_title_from_seed(title_seed),
+                model_used="unknown",
             )
             c.execute(
-                "INSERT INTO conversations(conversation_id, manager_token_hash, title, created_at, last_turn_at, turn_count) "
-                "VALUES(?, ?, ?, ?, ?, 0)",
+                "INSERT INTO conversations(conversation_id, manager_token_hash, title, created_at, last_turn_at, turn_count, model_used) "
+                "VALUES(?, ?, ?, ?, ?, 0, ?)",
                 (
                     convo.conversation_id,
                     convo.manager_token_hash,
                     convo.title,
                     now,
                     now,
+                    "unknown",
                 ),
             )
             self._prune_old_conversations(c, manager_token_hash)
@@ -242,6 +262,7 @@ def _row_to_convo(row: sqlite3.Row) -> ChatConversation:
         created_at=_parse_iso(row["created_at"]),
         last_turn_at=_parse_iso(row["last_turn_at"]),
         turn_count=int(row["turn_count"] or 0),
+        model_used=row["model_used"] or "unknown",
     )
 
 

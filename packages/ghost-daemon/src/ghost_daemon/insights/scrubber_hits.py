@@ -23,25 +23,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from vantage.schemas import RedactedContext
+from ghost_daemon.storage.migrations import ensure_scrubber_tables
 
 logger = logging.getLogger(__name__)
-
-_CREATE_SQL = """
-CREATE TABLE IF NOT EXISTS scrubber_hits (
-    kind         TEXT    NOT NULL,
-    occurred_at  TEXT    NOT NULL,
-    file_path    TEXT,
-    PRIMARY KEY (kind, occurred_at, file_path)
-);
-CREATE INDEX IF NOT EXISTS idx_scrubber_hits_at ON scrubber_hits(occurred_at);
-
-CREATE TABLE IF NOT EXISTS scrubber_overrides (
-    pattern      TEXT    NOT NULL,
-    kind         TEXT    NOT NULL,
-    overridden_at TEXT   NOT NULL,
-    PRIMARY KEY (pattern, kind)
-);
-"""
 
 
 @dataclass
@@ -58,8 +42,8 @@ class ScrubberHitStore:
         self._db_path = db_path
         self._lock = threading.Lock()
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as conn:
-            conn.executescript(_CREATE_SQL)
+        # Use shared helper so migrations can manage the version table too.
+        ensure_scrubber_tables(self._db_path)
 
     @contextmanager
     def _connect(self):

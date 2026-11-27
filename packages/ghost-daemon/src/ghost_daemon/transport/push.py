@@ -51,10 +51,12 @@ async def push_body(
     inherited = current_trace_id()
     trace_id = inherited if inherited and inherited != "-" else new_trace_id()
 
+    ts = str(int(time.time()))
     headers = {
         "Authorization": f"Bearer {subscriber.token_value}",
         "X-Vantage-Developer-Id": developer_id,
         "X-Vantage-Signature": sig,
+        "X-Vantage-Timestamp": ts,
         "X-Request-Id": trace_id,
         "Content-Type": "application/json",
     }

@@ -9,7 +9,8 @@ from urllib.parse import urlsplit
 
 from sqlmodel import Field, Session, SQLModel, create_engine, select
 
-from vantage.schemas import Channel, SubscriberIdentity
+from vantage.schemas import Channel, SubscriberIdentity, parse_channel
+from ghost_daemon.storage.migrations import migrate
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +80,8 @@ def _dec(value: str) -> str:
 class SubscriberRegistry:
     def __init__(self, db_path: Path) -> None:
         db_path.parent.mkdir(parents=True, exist_ok=True)
+        # Run migrations (idempotent) before creating SQLModel tables.
+        migrate(db_path)
         self._engine = create_engine(f"sqlite:///{db_path}", echo=False)
         SQLModel.metadata.create_all(self._engine)
 
@@ -235,7 +238,18 @@ class SubscriberRegistry:
         return result
 
     def to_identity(self, row: SubscriberRow) -> SubscriberIdentity:
-        channels = [Channel(c) for c in json.loads(row.channels_json)]
+        raw_channels = json.loads(row.channels_json)
+        channels: list[Channel] = []
+        for value in raw_channels:
+            parsed = parse_channel(value)
+            if parsed is None:
+                logger.warning(
+                    "Subscriber %s has unknown channel %r — ignoring it",
+                    row.id,
+                    value,
+                )
+                continue
+            channels.append(parsed)
         return SubscriberIdentity(
             subscriber_id=row.id,
             name=row.name,

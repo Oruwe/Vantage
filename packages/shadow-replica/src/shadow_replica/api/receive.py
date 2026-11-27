@@ -30,7 +30,7 @@ def make_router(
     notifications: list[NotificationConfig] | None = None,
 ) -> APIRouter:
     _notifications = notifications or []
-    r = APIRouter()
+    r = APIRouter(tags=["receive"])
 
     @r.post("/v1/receive")
     async def receive(request: Request):

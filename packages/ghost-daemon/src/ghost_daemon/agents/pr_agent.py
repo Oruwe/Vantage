@@ -12,7 +12,6 @@ from vantage.schemas import DraftPayload, PRDraft, RedactedContext
 from ghost_daemon.config import Config
 from ghost_daemon.models.registry import LLMProvider
 from ghost_daemon.redaction.scrubber import scrub
-from ghost_daemon.watchers.session_tail import SessionTailer
 
 logger = logging.getLogger(__name__)
 
@@ -49,10 +48,10 @@ class PRState(TypedDict):
 
 
 class PRAgent:
-    def __init__(self, cfg: Config, llm: LLMProvider, tailer: SessionTailer) -> None:
+    def __init__(self, cfg: Config, llm: LLMProvider, turn_collector) -> None:
         self._cfg = cfg
         self._llm = llm
-        self._tailer = tailer
+        self._turn_collector = turn_collector
         self._graph = self._build()
 
     async def run(
@@ -89,19 +88,10 @@ class PRAgent:
 
     async def _collect_history(self, state: PRState) -> dict:
         recent_turns: list[str] = []
-        for session_dir in self._cfg.resolved_session_dirs:
-            for jsonl in session_dir.rglob("*.jsonl"):
-                try:
-                    turns = await self._tailer.tail_recent(jsonl, n=30)
-                    recent_turns.extend(
-                        f"[{t.role}] {t.content_excerpt}" for t in turns
-                    )
-                    if len(recent_turns) > 80:
-                        break
-                except Exception:
-                    continue
-            if len(recent_turns) > 80:
-                break
+        all_turns = await self._turn_collector(limit_per_source=30)
+        recent_turns.extend(
+            f"[{t.role}] {t.content_excerpt}" for t in all_turns
+        )
         return {"session_context": "\n".join(recent_turns[-80:])}
 
     async def _scrub(self, state: PRState) -> dict:

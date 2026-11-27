@@ -197,7 +197,7 @@ async def _get_initiatives(ctx: ToolContext, args: dict) -> dict:
 
 async def _get_threads(ctx: ToolContext, args: dict) -> dict:
     from datetime import datetime, timedelta, timezone
-    from shadow_replica.api.ui_api import _build_threads
+    from shadow_replica.api.threads import build_threads
 
     hours = int(args.get("hours") or 72)
     hours = max(1, min(hours, 24 * 30))
@@ -207,7 +207,7 @@ async def _get_threads(ctx: ToolContext, args: dict) -> dict:
     period_start = period_end - timedelta(hours=hours)
     rows = ctx.store.list_all(limit=5000)
     dev_name_map = {d.developer_id: d.name for d in ctx.cfg.trusted_devs}
-    threads = _build_threads(rows, dev_name_map, period_start, limit)
+    threads = build_threads(rows, dev_name_map, period_start, limit)
     # Trim the item list per thread so the tool-result stays readable.
     for t in threads:
         t["items"] = t["items"][:5]

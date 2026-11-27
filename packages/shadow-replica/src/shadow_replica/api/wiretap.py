@@ -41,7 +41,7 @@ def _require_manager(request: Request, manager_token: str, allow_query_token: bo
 
 
 def make_router(bus: "WiretapBus", cfg: "ReplicaConfig") -> APIRouter:
-    r = APIRouter(prefix="/ui/api/wiretap")
+    r = APIRouter(prefix="/ui/api/wiretap", tags=["wiretap"])
 
     @r.get("/recent")
     async def recent(request: Request, limit: int = 100):

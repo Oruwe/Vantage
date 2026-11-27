@@ -1,13 +1,19 @@
 from __future__ import annotations
 
 import logging
-
 import json
+import time
 from pathlib import Path
 
 from fastapi import FastAPI, Request, WebSocket
 from fastapi.responses import FileResponse, JSONResponse, Response
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from slowapi.util import get_remote_address
 
+from vantage.retry import RetryPolicy, with_retry
+
+from shadow_replica.agent.chat_memory import ChatMemory
 from shadow_replica.agent.subscriber_agent import SubscriberAgent
 from shadow_replica.api.dashboard import make_router as make_dashboard_router
 from shadow_replica.api.github_webhook import make_router as make_github_webhook_router
@@ -33,6 +39,23 @@ _STATIC_DIR = Path(__file__).parent / "static"
 logger = logging.getLogger(__name__)
 
 
+def _rate_key(request: Request) -> str:
+    """Rate-limit key: prefer bearer token identity, fall back to IP."""
+    auth = request.headers.get("Authorization", "")
+    if auth.startswith("Bearer "):
+        # Use a hash of the token so we don't log the raw token.
+        import hashlib
+        return "token:" + hashlib.sha256(auth.removeprefix("Bearer ").strip().encode()).hexdigest()[:16]
+    return f"ip:{get_remote_address(request)}"
+
+
+limiter = Limiter(key_func=_rate_key, default_limits=["200/minute", "20/second"])
+
+_STATIC_DIR = Path(__file__).parent / "static"
+
+logger = logging.getLogger(__name__)
+
+
 class _LLMWrapper:
     """Thin async LLM wrapper exposing a uniform complete() interface.
 
@@ -40,63 +63,86 @@ class _LLMWrapper:
     latency sample, a per-outcome counter, and (where the SDK exposes it)
     an input/output token tally. The labels keep provider+model+operation
     low-cardinality so Grafana groupings stay cheap.
+
+    Includes exponential backoff retry for transient failures.
     """
 
-    def __init__(self, client, model: str, is_anthropic: bool = False, provider: str = "") -> None:
+    def __init__(
+        self,
+        client,
+        model: str,
+        is_anthropic: bool = False,
+        provider: str = "",
+        retry_policy: "RetryPolicy | None" = None,
+    ) -> None:
         self._client = client
         self._model = model
         self._is_anthropic = is_anthropic
         self._provider = provider or ("anthropic" if is_anthropic else "openai_compat")
+        self._retry_policy = retry_policy or RetryPolicy(
+            max_attempts=3,
+            base_delay=1.0,
+            max_delay=30.0,
+            jitter=0.2,
+            retry_exceptions=(
+                ConnectionError,
+                TimeoutError,
+                IOError,
+            ),
+        )
 
     async def complete(self, messages: list[dict], max_tokens: int = 500) -> str:
-        import time
         from shadow_replica.metrics import (
             llm_call_duration_seconds, llm_calls_total, llm_tokens_total,
         )
 
         operation = "messages.create" if self._is_anthropic else "chat.completions.create"
         provider, model = self._provider, self._model
-        t0 = time.monotonic()
-        try:
-            if self._is_anthropic:
-                resp = await self._client.messages.create(
-                    model=model, max_tokens=max_tokens, messages=messages,
-                )
-                text = resp.content[0].text
-                usage = getattr(resp, "usage", None)
-                if usage is not None:
-                    in_tok = int(getattr(usage, "input_tokens", 0) or 0)
-                    out_tok = int(getattr(usage, "output_tokens", 0) or 0)
-                    if in_tok:
-                        llm_tokens_total.labels(provider=provider, model=model, kind="input").inc(in_tok)
-                    if out_tok:
-                        llm_tokens_total.labels(provider=provider, model=model, kind="output").inc(out_tok)
-            else:
-                resp = await self._client.chat.completions.create(
-                    model=model, messages=messages, max_tokens=max_tokens,
-                )
-                text = resp.choices[0].message.content or ""
-                usage = getattr(resp, "usage", None)
-                if usage is not None:
-                    in_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
-                    out_tok = int(getattr(usage, "completion_tokens", 0) or 0)
-                    if in_tok:
-                        llm_tokens_total.labels(provider=provider, model=model, kind="input").inc(in_tok)
-                    if out_tok:
-                        llm_tokens_total.labels(provider=provider, model=model, kind="output").inc(out_tok)
-            llm_calls_total.labels(
-                provider=provider, model=model, operation=operation, outcome="ok",
-            ).inc()
-            return text
-        except Exception:
-            llm_calls_total.labels(
-                provider=provider, model=model, operation=operation, outcome="error",
-            ).inc()
-            raise
-        finally:
-            llm_call_duration_seconds.labels(
-                provider=provider, model=model, operation=operation,
-            ).observe(time.monotonic() - t0)
+
+        async def _call() -> str:
+            t0 = time.monotonic()
+            try:
+                if self._is_anthropic:
+                    resp = await self._client.messages.create(
+                        model=model, max_tokens=max_tokens, messages=messages,
+                    )
+                    text = resp.content[0].text
+                    usage = getattr(resp, "usage", None)
+                    if usage is not None:
+                        in_tok = int(getattr(usage, "input_tokens", 0) or 0)
+                        out_tok = int(getattr(usage, "output_tokens", 0) or 0)
+                        if in_tok:
+                            llm_tokens_total.labels(provider=provider, model=model, kind="input").inc(in_tok)
+                        if out_tok:
+                            llm_tokens_total.labels(provider=provider, model=model, kind="output").inc(out_tok)
+                else:
+                    resp = await self._client.chat.completions.create(
+                        model=model, messages=messages, max_tokens=max_tokens,
+                    )
+                    text = resp.choices[0].message.content or ""
+                    usage = getattr(resp, "usage", None)
+                    if usage is not None:
+                        in_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
+                        out_tok = int(getattr(usage, "completion_tokens", 0) or 0)
+                        if in_tok:
+                            llm_tokens_total.labels(provider=provider, model=model, kind="input").inc(in_tok)
+                        if out_tok:
+                            llm_tokens_total.labels(provider=provider, model=model, kind="output").inc(out_tok)
+                llm_calls_total.labels(
+                    provider=provider, model=model, operation=operation, outcome="ok",
+                ).inc()
+                return text
+            except Exception:
+                llm_calls_total.labels(
+                    provider=provider, model=model, operation=operation, outcome="error",
+                ).inc()
+                raise
+            finally:
+                llm_call_duration_seconds.labels(
+                    provider=provider, model=model, operation=operation,
+                ).observe(time.monotonic() - t0)
+
+        return await with_retry(_call, policy=self._retry_policy)
 
 
 class _MockReplicaLLM:
@@ -131,9 +177,22 @@ def _build_llm(cfg: "ReplicaConfig") -> "_LLMWrapper | _MockReplicaLLM | None":
         model = cfg.llm.model or "gpt-4o-mini"
         api_key = os.environ.get(cfg.llm.api_key_env, "") if cfg.llm.api_key_env else ""
 
+        # Shared retry policy for all providers
+        retry_policy = RetryPolicy(
+            max_attempts=3,
+            base_delay=1.0,
+            max_delay=30.0,
+            jitter=0.2,
+            retry_exceptions=(
+                ConnectionError,
+                TimeoutError,
+                IOError,
+            ),
+        )
+
         if provider == "ollama":
             client = AsyncOpenAI(base_url=f"{cfg.llm.endpoint}/v1", api_key="ollama")
-            return _LLMWrapper(client, model, provider="ollama")
+            return _LLMWrapper(client, model, provider="ollama", retry_policy=retry_policy)
         if provider in ("openrouter", "openai_compat", "groq", "grok"):
             endpoint = cfg.llm.endpoint or {
                 "groq": "https://api.groq.com/openai/v1",
@@ -141,22 +200,25 @@ def _build_llm(cfg: "ReplicaConfig") -> "_LLMWrapper | _MockReplicaLLM | None":
                 "openrouter": "https://openrouter.ai/api/v1",
             }.get(provider, cfg.llm.endpoint)
             client = AsyncOpenAI(base_url=endpoint, api_key=api_key or "x")
-            return _LLMWrapper(client, model, provider=provider)
+            return _LLMWrapper(client, model, provider=provider, retry_policy=retry_policy)
         if provider == "anthropic":
             from anthropic import AsyncAnthropic
             client = AsyncAnthropic(api_key=api_key)
             return _LLMWrapper(
                 client, model or "claude-haiku-4-5-20251001",
-                is_anthropic=True, provider="anthropic",
+                is_anthropic=True, provider="anthropic", retry_policy=retry_policy,
             )
         client = AsyncOpenAI(api_key=api_key)
-        return _LLMWrapper(client, model, provider=provider or "openai")
+        return _LLMWrapper(client, model, provider=provider or "openai", retry_policy=retry_policy)
     except Exception as exc:
         logger.warning("Could not build replica LLM client: %s", exc)
         return None
 
 
-def build_app(cfg: ReplicaConfig) -> FastAPI:
+def build_app(
+    cfg: ReplicaConfig,
+    chat_memory: "ChatMemory | None" = None,
+) -> FastAPI:
     embedder = Embedder(
         provider=cfg.embeddings.provider,
         model=cfg.embeddings.model,
@@ -176,14 +238,33 @@ def build_app(cfg: ReplicaConfig) -> FastAPI:
 
     # Manager agent (M13) — tool-calling investigation surface. Requires
     # provider=anthropic + ANTHROPIC_API_KEY; otherwise /ui/api/chat 503s.
-    from shadow_replica.agent.chat_memory import ChatMemory
     from shadow_replica.agent.manager_agent import build_manager_agent
     from shadow_replica.agent.tools import ToolContext
-    chat_memory = ChatMemory(cfg.config_dir / "chat_memory.db")
+    if chat_memory is None:
+        # Use unique DB per process+worker+random to avoid parallel test collisions on Windows.
+        # In production this is a single process so the suffix is harmless.
+        import os
+        import uuid
+        worker_id = os.environ.get("PYTEST_XDIST_WORKER", "")
+        pid = os.getpid()
+        suffix_parts = []
+        if worker_id:
+            suffix_parts.append(worker_id)
+        if pid > 1:
+            suffix_parts.append(str(pid))
+        # Add random component for per-test uniqueness within same worker
+        suffix_parts.append(uuid.uuid4().hex[:8])
+        suffix = "." + ".".join(suffix_parts) if suffix_parts else ""
+        chat_memory = ChatMemory(cfg.config_dir / f"chat_memory{suffix}.db")
     tool_ctx = ToolContext(store=store, hub=hub, cfg=cfg, agent=agent)
     manager_agent = build_manager_agent(tool_ctx, chat_memory, cfg, bus=bus)
 
     app = FastAPI(title="Vantage Shadow Replica", docs_url="/docs", redoc_url=None)
+    # Store chat_memory on app.state for test fixture access
+    app.state.chat_memory = chat_memory
+    # Rate limiting — added first so it wraps everything.
+    app.state.limiter = limiter
+    app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
     # Metrics middleware is added BEFORE RequestIdMiddleware so it becomes
     # the inner middleware — its ``dispatch`` sees the final status_code
     # emitted by downstream handlers. RequestIdMiddleware then wraps it so
@@ -222,7 +303,15 @@ def build_app(cfg: ReplicaConfig) -> FastAPI:
         return JSONResponse({"status": "ok", "trusted_devs": len(cfg.trusted_devs)})
 
     @app.get("/metrics")
-    async def metrics():
+    async def metrics(request: Request):
+        """Prometheus scrape endpoint — protected by manager token."""
+        auth = request.headers.get("Authorization", "")
+        if not auth.startswith("Bearer "):
+            return Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})
+        provided = auth.removeprefix("Bearer ").strip()
+        import hmac
+        if not cfg.manager_token or not hmac.compare_digest(provided, cfg.manager_token):
+            return Response(status_code=401, headers={"WWW-Authenticate": "Bearer"})
         from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
         return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
@@ -300,5 +389,13 @@ def build_app(cfg: ReplicaConfig) -> FastAPI:
 
         effective_machine_id = machine_id or websocket.headers.get("X-Vantage-Developer-Id", developer_id)
         await hub.handle_connection(developer_id, effective_machine_id, websocket)
+
+    # Shutdown: close chat_memory to release SQLite file locks (Windows).
+    @app.on_event("shutdown")
+    async def _shutdown_chat_memory():
+        try:
+            chat_memory.close()
+        except Exception:
+            pass
 
     return app

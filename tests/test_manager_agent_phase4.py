@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import tempfile
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -30,13 +32,21 @@ from fastapi.testclient import TestClient
 
 @pytest.fixture
 def replica_tmp(monkeypatch):
-    with tempfile.TemporaryDirectory() as td:
-        tmp = Path(td)
-        monkeypatch.setattr(
-            "shadow_replica.config._replica_config_dir",
-            lambda: tmp,
-        )
-        yield tmp
+    # Use a unique subdirectory in system temp that we don't auto-cleanup
+    # (Windows locks SQLite files briefly after close, causing cleanup failures)
+    base = Path(tempfile.gettempdir()) / f"vantage_test_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    base.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(
+        "shadow_replica.config._replica_config_dir",
+        lambda: base,
+    )
+    yield base
+    # Best-effort cleanup; ignore Windows file locks
+    try:
+        import shutil
+        shutil.rmtree(base, ignore_errors=True)
+    except Exception:
+        pass
 
 
 @pytest.fixture
@@ -381,8 +391,9 @@ def test_approve_endpoint_503_without_agent(client):
     assert r.status_code == 503
 
 
-def test_pending_endpoint_404_without_pending(client, replica_tmp, monkeypatch):
+def test_pending_endpoint_404_without_pending(client, replica_tmp, monkeypatch, tmp_path):
     from shadow_replica.agent.manager_agent import ManagerAgent
+    from shadow_replica.agent.chat_memory import ChatMemory
 
     fake = _FakeAnthropic([])
 
@@ -395,16 +406,19 @@ def test_pending_endpoint_404_without_pending(client, replica_tmp, monkeypatch):
     from shadow_replica.config import load
     cfg = load()
     cfg.qdrant.enabled = False
-    app = build_app(cfg)
+    # Use a unique chat_memory per test to avoid parallel test conflicts on Windows
+    chat_memory = ChatMemory(tmp_path / "chat_memory.db")
+    app = build_app(cfg, chat_memory=chat_memory)
     with TestClient(app) as c:
         headers = {"Authorization": f"Bearer {cfg.manager_token}"}
         r = c.get("/ui/api/chat/pending/unknown-id", headers=headers)
         assert r.status_code == 404
 
 
-def test_approve_endpoint_e2e(replica_tmp, monkeypatch):
+def test_approve_endpoint_e2e(replica_tmp, monkeypatch, tmp_path):
     """Full flow: /chat/stream pauses, GET /chat/pending/{id}, POST /chat/approve resumes."""
     from shadow_replica.agent.manager_agent import ManagerAgent
+    from shadow_replica.agent.chat_memory import ChatMemory
 
     fake = _FakeAnthropic([
         _FakeMessage(
@@ -424,7 +438,9 @@ def test_approve_endpoint_e2e(replica_tmp, monkeypatch):
     cfg = load()
     cfg.qdrant.enabled = False
     cfg.trusted_devs.append(TrustedDev(developer_id="alice", name="Alice", token_value="vsub_alice"))
-    app = build_app(cfg)
+    # Use a unique chat_memory per test to avoid parallel test conflicts on Windows
+    chat_memory = ChatMemory(tmp_path / "chat_memory.db")
+    app = build_app(cfg, chat_memory=chat_memory)
     with TestClient(app) as c:
         headers = {"Authorization": f"Bearer {cfg.manager_token}"}
 
@@ -468,9 +484,21 @@ def test_approve_endpoint_e2e(replica_tmp, monkeypatch):
 
 # ── UI static assertions ───────────────────────────────────────────────────
 
+_STATIC = Path(__file__).resolve().parents[1] / "packages" / "shadow-replica" / "src" / "shadow_replica" / "static"
+
+
+def _combined_static() -> str:
+    return (
+        (_STATIC / "index.html").read_text(encoding="utf-8")
+        + "\n"
+        + (_STATIC / "app.js").read_text(encoding="utf-8")
+        + "\n"
+        + (_STATIC / "app.css").read_text(encoding="utf-8")
+    )
+
+
 def test_ui_has_approval_controls():
-    html = (Path(__file__).resolve().parents[1] / "packages" / "shadow-replica"
-            / "src" / "shadow_replica" / "static" / "index.html").read_text(encoding="utf-8")
+    html = _combined_static()
     assert "agAddConfirmControls" in html
     assert "agResolveApproval" in html
     # Buttons visible to the manager
@@ -484,8 +512,7 @@ def test_ui_has_approval_controls():
 
 
 def test_ui_dangerous_tool_warning_present():
-    html = (Path(__file__).resolve().parents[1] / "packages" / "shadow-replica"
-            / "src" / "shadow_replica" / "static" / "index.html").read_text(encoding="utf-8")
+    html = _combined_static()
     # Confirmation message mentions "approval" or "live"
     assert ("Needs approval" in html or "approval" in html.lower())
     assert "touch a developer" in html.lower() or "live session" in html.lower()

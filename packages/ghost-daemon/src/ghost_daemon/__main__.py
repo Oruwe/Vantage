@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import sys
 import webbrowser
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -10,6 +9,26 @@ from typing import Annotated
 import typer
 
 app = typer.Typer(name="vantage-ghost", help="Vantage — developer-first engineering journal.")
+
+from ghost_daemon.cli.github import github_app
+from ghost_daemon.cli.hooks import hook_app
+from ghost_daemon.cli.pairing import pair_command
+# Compatibility re-exports: these helpers used to live in this module and are
+# imported from here by tests and by external tooling.
+from ghost_daemon.cli.pairing import _build_pairing_code as _build_pairing_code
+from ghost_daemon.cli.pairing import _infer_github_login as _infer_github_login
+from ghost_daemon.cli.scrubber import scrubber_app
+from ghost_daemon.cli.service import service_app
+from ghost_daemon.cli.subscribers import policy_edit, share, subscribers_app
+
+app.command("pair")(pair_command)
+app.command("share")(share)
+app.command("policy")(policy_edit)
+app.add_typer(subscribers_app, name="subscribers")
+app.add_typer(scrubber_app, name="scrubber")
+app.add_typer(hook_app, name="hook")
+app.add_typer(service_app, name="service")
+app.add_typer(github_app, name="github")
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Helpers
@@ -312,7 +331,7 @@ def digest(
 
     typer.echo(f"Generating digest for {period_start.date()} → {period_end.date()} …")
 
-    agent = DigestAgent(cfg, daemon.llm, daemon.project_map, daemon.tailer, qdrant=daemon.qdrant, edits=daemon.edits)
+    agent = DigestAgent(cfg, daemon.llm, daemon.project_map, daemon.collect_recent_turns, qdrant=daemon.qdrant, edits=daemon.edits)
 
     async def _run():
         draft = await agent.run(period_start, period_end, repo_filter=repo or None)
@@ -470,434 +489,6 @@ def check():
         raise typer.Exit(1)
 
 
-def _infer_github_login() -> str:
-    """Best-effort guess at the local user's GitHub login from `git config`.
-
-    Preferred source: `git config github.user` (if the user set it explicitly).
-    Fallback: strip @ from `user.email` when it looks like `<handle>@users.noreply.github.com`.
-    Returns "" when nothing confident is available.
-    """
-    import subprocess
-
-    def _git(*args: str) -> str:
-        try:
-            out = subprocess.run(
-                ["git", "config", "--get", *args],
-                capture_output=True, text=True, timeout=2,
-            )
-            return (out.stdout or "").strip() if out.returncode == 0 else ""
-        except Exception:
-            return ""
-
-    explicit = _git("github.user")
-    if explicit:
-        return explicit
-    email = _git("user.email")
-    if email.endswith("@users.noreply.github.com"):
-        local = email.split("@", 1)[0]
-        # GitHub noreply emails are like "12345678+alice@…" — strip the id prefix.
-        if "+" in local:
-            local = local.split("+", 1)[1]
-        return local
-    return ""
-
-
-def _build_pairing_code(cfg, identity, github_login: str = "") -> str:
-    """Encode a developer→manager pairing blob as base64url(json)."""
-    import base64
-    import json as _json
-
-    blob = {
-        "v": 1,
-        "developer_id": cfg.developer_id,
-        "name": cfg.display_name or cfg.developer_id,
-        "subscriber_id": identity.subscriber_id,
-        "token": identity.token_value,
-        "receive_url": identity.receive_url,
-    }
-    gh = github_login or _infer_github_login()
-    if gh:
-        blob["github_login"] = gh
-    raw = _json.dumps(blob, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
-
-
-@app.command("pair")
-def pair_command(
-    receive_url: Annotated[str, typer.Argument(help="Manager's shadow-replica URL, e.g. https://manager-host:7475")],
-    name: Annotated[str, typer.Option("--name", "-n", help="How the manager should label you")] = "",
-    github_login: Annotated[str, typer.Option("--github-login", "-g", help="Your GitHub username (for webhook attribution). Auto-detected from git config if omitted.")] = "",
-    channels: Annotated[list[str], typer.Option("--channels", "-c", help="Channels to share (default: all common ones)")] = [
-        "weekly_digest", "commit_report", "standup", "pr_draft", "quick_note",
-    ],
-    allow_insecure_http: Annotated[bool, typer.Option("--allow-insecure-http", help="Allow a plain http:// URL to another machine (token and artifacts travel unencrypted)")] = False,
-):
-    """Create a subscriber and print a one-string pairing code for the manager.
-
-    This is the easy path: run this, give the manager the printed code, and they
-    paste it into their dashboard's 'Add Developer' dialog. No tokens to copy
-    separately, no restart on their side.
-    """
-    from ghost_daemon import config as _cfg_mod
-    from ghost_daemon.subscribers.registry import SubscriberRegistry
-    from vantage.schemas import Channel
-
-    cfg = _cfg_mod.load()
-    registry = SubscriberRegistry(cfg.sqlite_path)
-
-    label = (name or cfg.display_name or cfg.developer_id)
-    try:
-        parsed_channels = [Channel(c) for c in channels]
-    except ValueError as exc:
-        typer.echo(f"Unknown channel: {exc}", err=True)
-        raise typer.Exit(1)
-
-    try:
-        identity = registry.add(label, receive_url, parsed_channels, allow_insecure_http=allow_insecure_http)
-    except ValueError as exc:
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(1)
-    inferred = github_login or _infer_github_login()
-    code = _build_pairing_code(cfg, identity, github_login=inferred)
-
-    typer.echo(f"\nSubscriber created ({identity.subscriber_id}). Give the manager this code:\n")
-    typer.echo(f"  {code}\n")
-    if inferred:
-        typer.echo(f"GitHub login carried in code: {inferred}")
-    else:
-        typer.echo("No GitHub login detected (run with --github-login <handle> if you want PR events attributed to you).")
-    typer.echo(f"They paste it into {receive_url.rstrip('/')}/ → 'Add Developer'.")
-
-
-subscribers_app = typer.Typer(help="Manage subscribers — who receives your approved artifacts.")
-app.add_typer(subscribers_app, name="subscribers")
-
-
-scrubber_app = typer.Typer(help="Inspect and export scrubber insights (local only).")
-app.add_typer(scrubber_app, name="scrubber")
-
-
-@scrubber_app.command("export-overrides")
-def scrubber_export_overrides(
-    out: Annotated[str, typer.Option("--out", "-o", help="Write JSONL to this path (default: stdout)")] = "",
-) -> None:
-    """Emit recorded false-positive overrides as JSONL precision fixtures.
-
-    Each line is a precision case the scrubber eval can run against:
-      {"id": "override-<n>", "input": "<pattern>", "expected_kinds": [], ...}
-
-    No network, no telemetry — reads from your local vantage.db.
-    """
-    import json as _json
-    from ghost_daemon import config as _cfg_mod
-    from ghost_daemon.insights.scrubber_hits import ScrubberHitStore
-
-    cfg = _cfg_mod.load()
-    hits = ScrubberHitStore(cfg.sqlite_path)
-    overrides = hits.recent_overrides(limit=10000)
-
-    lines: list[str] = []
-    for i, (pattern, kind, _at) in enumerate(overrides):
-        fixture = {
-            "id": f"override-{i}",
-            "input": pattern,
-            "expected_kinds": [],
-            "require_substrings": [pattern[:60]],
-            "note": f"reported as false-positive for kind={kind}",
-        }
-        lines.append(_json.dumps(fixture, separators=(",", ":"), sort_keys=True))
-
-    body = "\n".join(lines) + ("\n" if lines else "")
-    if out:
-        Path(out).write_text(body, encoding="utf-8")
-        typer.echo(f"Wrote {len(lines)} override fixture(s) to {out}")
-    else:
-        typer.echo(body if lines else "(no overrides recorded yet)")
-
-
-@subscribers_app.command("pair")
-def subscribers_pair(
-    subscriber: Annotated[str, typer.Argument(help="Existing subscriber ID or name")],
-):
-    """Print a one-string pairing code for an existing subscriber (no new token issued)."""
-    from ghost_daemon import config as _cfg_mod
-    from ghost_daemon.subscribers.registry import SubscriberRegistry
-
-    cfg = _cfg_mod.load()
-    registry = SubscriberRegistry(cfg.sqlite_path)
-    row = registry.get(subscriber) or registry.get_by_name(subscriber)
-    if not row:
-        typer.echo(f"Subscriber {subscriber!r} not found.", err=True)
-        raise typer.Exit(1)
-    identity = registry.to_identity(row)
-    code = _build_pairing_code(cfg, identity)
-    typer.echo(code)
-
-
-@subscribers_app.command("add")
-def subscribers_add(
-    name: Annotated[str, typer.Argument(help="Display name for this subscriber, e.g. 'alice'")],
-    receive_url: Annotated[str, typer.Option("--receive-url", "-u", help="Base URL of their shadow-replica")] = "",
-    channels: Annotated[list[str], typer.Option("--channels", "-c", help="Channels to enable (default: weekly_digest)")] = ["weekly_digest"],
-    allow_insecure_http: Annotated[bool, typer.Option("--allow-insecure-http", help="Allow a plain http:// URL to another machine (token and artifacts travel unencrypted)")] = False,
-):
-    """Add a subscriber. Prints the token they need to configure their shadow-replica."""
-    from ghost_daemon import config as _cfg_mod
-    from ghost_daemon.subscribers.registry import SubscriberRegistry, validate_receive_url
-    from vantage.schemas import Channel
-
-    if not receive_url:
-        receive_url = typer.prompt("Subscriber's shadow-replica URL (e.g. https://server:7475)")
-    try:
-        validate_receive_url(receive_url, allow_insecure_http=allow_insecure_http)
-    except ValueError as exc:
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(1)
-
-    cfg = _cfg_mod.load()
-    registry = SubscriberRegistry(cfg.sqlite_path)
-
-    parsed_channels = []
-    for ch in channels:
-        try:
-            parsed_channels.append(Channel(ch))
-        except ValueError:
-            typer.echo(f"Unknown channel {ch!r}. Valid: weekly_digest, commit_report, standup, pr_draft", err=True)
-            raise typer.Exit(1)
-
-    identity = registry.add(name, receive_url, parsed_channels, allow_insecure_http=allow_insecure_http)
-
-    typer.echo(f"\nSubscriber '{identity.name}' added.")
-    typer.echo(f"  ID         : {identity.subscriber_id}")
-    typer.echo(f"  Channels   : {', '.join(c.value for c in identity.channels)}")
-    typer.echo(f"  Receive URL: {identity.receive_url}")
-
-    code = _build_pairing_code(cfg, identity)
-    typer.echo(f"\n── One-click pairing code ─────────────────────────────────────")
-    typer.echo(f"Give {name} this single string. They paste it into their dashboard")
-    typer.echo(f"under 'Add Developer':")
-    typer.echo(f"")
-    typer.echo(f"  {code}")
-    typer.echo(f"")
-    typer.echo(f"(Advanced: or run `shadow-replica import-dev {cfg.developer_id} --name \"{cfg.display_name or cfg.developer_id}\" --token {identity.token_value}`)")
-
-
-@subscribers_app.command("list")
-def subscribers_list():
-    """List all subscribers."""
-    from ghost_daemon import config as _cfg_mod
-    from ghost_daemon.subscribers.registry import SubscriberRegistry
-    import json
-
-    cfg = _cfg_mod.load()
-    registry = SubscriberRegistry(cfg.sqlite_path)
-    rows = registry.list_all()
-
-    if not rows:
-        typer.echo("No subscribers configured. Use 'vantage-ghost subscribers add' to add one.")
-        return
-
-    typer.echo(f"{'NAME':<20} {'ID':<18} {'STATUS':<10} {'CHANNELS'}")
-    typer.echo("-" * 70)
-    for row in rows:
-        channels = ", ".join(json.loads(row.channels_json))
-        status = "revoked" if row.revoked_at else "active"
-        typer.echo(f"{row.name:<20} {row.id:<18} {status:<10} {channels}")
-
-
-@subscribers_app.command("show-token")
-def subscribers_show_token(
-    subscriber: Annotated[str, typer.Argument(help="Subscriber ID or name")],
-):
-    """Print the bearer token for a subscriber (needed for shadow-replica import-dev)."""
-    from ghost_daemon import config as _cfg_mod
-    from ghost_daemon.subscribers.registry import SubscriberRegistry
-
-    cfg = _cfg_mod.load()
-    registry = SubscriberRegistry(cfg.sqlite_path)
-    row = registry.get(subscriber) or registry.get_by_name(subscriber)
-    if not row:
-        typer.echo(f"Subscriber {subscriber!r} not found.", err=True)
-        raise typer.Exit(1)
-    typer.echo(registry.to_identity(row).token_value)
-
-
-@subscribers_app.command("revoke")
-def subscribers_revoke(
-    subscriber: Annotated[str, typer.Argument(help="Subscriber ID or name")],
-):
-    """Revoke a subscriber. Future pushes to them will be skipped immediately."""
-    from ghost_daemon import config as _cfg_mod
-    from ghost_daemon.subscribers.registry import SubscriberRegistry
-
-    cfg = _cfg_mod.load()
-    registry = SubscriberRegistry(cfg.sqlite_path)
-
-    row = registry.get(subscriber) or registry.get_by_name(subscriber)
-    if not row:
-        typer.echo(f"Subscriber {subscriber!r} not found.", err=True)
-        raise typer.Exit(1)
-
-    registry.revoke(row.id)
-    typer.echo(f"Subscriber '{row.name}' ({row.id}) revoked. Future pushes will be skipped.")
-
-
-@subscribers_app.command("rotate")
-def subscribers_rotate(
-    subscriber: Annotated[str, typer.Argument(help="Subscriber ID or name")],
-):
-    """Rotate the bearer token for a subscriber. Old token is immediately invalidated."""
-    from ghost_daemon import config as _cfg_mod
-    from ghost_daemon.subscribers.registry import SubscriberRegistry
-
-    cfg = _cfg_mod.load()
-    registry = SubscriberRegistry(cfg.sqlite_path)
-
-    row = registry.get(subscriber) or registry.get_by_name(subscriber)
-    if not row:
-        typer.echo(f"Subscriber {subscriber!r} not found.", err=True)
-        raise typer.Exit(1)
-    if row.revoked_at:
-        typer.echo(f"Subscriber '{row.name}' is already revoked.", err=True)
-        raise typer.Exit(1)
-
-    new_token = registry.rotate(row.id)
-    typer.echo(f"Token rotated for '{row.name}' ({row.id}).")
-    typer.echo(f"\nNew token (give this to {row.name} — old token is now invalid):")
-    typer.echo(f"  {new_token}")
-    typer.echo(f"\nThey should update their shadow-replica with:")
-    typer.echo(f"  shadow-replica import-dev {cfg.developer_id} --name \"{row.name}\" --token {new_token}")
-
-
-@subscribers_app.command("token-history")
-def subscribers_token_history(
-    subscriber: Annotated[str, typer.Argument(help="Subscriber ID or name")],
-):
-    """Show the full token issuance and revocation history for a subscriber."""
-    from ghost_daemon import config as _cfg_mod
-    from ghost_daemon.subscribers.registry import SubscriberRegistry
-
-    cfg = _cfg_mod.load()
-    registry = SubscriberRegistry(cfg.sqlite_path)
-
-    row = registry.get(subscriber) or registry.get_by_name(subscriber)
-    if not row:
-        typer.echo(f"Subscriber {subscriber!r} not found.", err=True)
-        raise typer.Exit(1)
-
-    history = registry.token_history(row.id)
-    if not history:
-        typer.echo(f"No token history for '{row.name}'.")
-        return
-
-    typer.echo(f"Token history for '{row.name}' ({row.id}) — {len(history)} entr{'y' if len(history)==1 else 'ies'}:")
-    typer.echo(f"{'#':<4} {'ISSUED':<26} {'REVOKED':<26} {'REASON'}")
-    typer.echo("-" * 80)
-    for i, h in enumerate(history, 1):
-        revoked = h.revoked_at or "—"
-        typer.echo(f"{i:<4} {h.issued_at:<26} {revoked:<26} {h.revocation_reason}")
-
-
-@app.command("share")
-def share(
-    draft_id: Annotated[str, typer.Argument(help="Draft ID to approve and share")],
-    to: Annotated[str, typer.Option("--to", help="Subscriber ID or name")] = "",
-):
-    """Approve a draft and push it to a specific subscriber (or all active subscribers)."""
-    from ghost_daemon import config as _cfg_mod
-    from ghost_daemon.daemon import GhostDaemon
-    from ghost_daemon.subscribers.registry import SubscriberRegistry
-    from ghost_daemon.transport.push import push_body
-    from vantage.schemas import ApprovalSource
-
-    cfg = _cfg_mod.load()
-    daemon = GhostDaemon(cfg)
-    registry = SubscriberRegistry(cfg.sqlite_path)
-
-    row = daemon.store.get_draft(draft_id)
-    if not row:
-        typer.echo(f"Draft {draft_id!r} not found.", err=True)
-        raise typer.Exit(1)
-
-    if row.status == "rejected":
-        typer.echo(f"Draft {draft_id!r} was rejected — cannot share.", err=True)
-        raise typer.Exit(1)
-
-    if row.status == "approved":
-        approved = daemon.gate.get_approved(draft_id)
-    else:
-        approved = daemon.gate.approve(draft_id, source=ApprovalSource.MANUAL)
-
-    targets = []
-    if to:
-        sub_row = registry.get(to) or registry.get_by_name(to)
-        if not sub_row:
-            typer.echo(f"Subscriber {to!r} not found.", err=True)
-            raise typer.Exit(1)
-        if sub_row.revoked_at:
-            typer.echo(f"Subscriber {to!r} is revoked.", err=True)
-            raise typer.Exit(1)
-        targets = [sub_row]
-    else:
-        targets = registry.subscribers_for_channel(approved.artifact_type)
-        if not targets:
-            typer.echo("No active subscribers for this artifact type. Approve saved locally.")
-            return
-
-    body = approved.model_dump_json().encode("utf-8")
-
-    async def _do_push():
-        results = []
-        any_ok = False
-        for sub_row in targets:
-            identity = registry.to_identity(sub_row)
-            ok = await push_body(body, identity, cfg.developer_id)
-            results.append((identity.name, ok))
-            if ok:
-                any_ok = True
-            else:
-                daemon.outbox.enqueue(
-                    approval_id=approved.approval_id,
-                    subscriber_id=identity.subscriber_id,
-                    body=body,
-                    last_error="initial share push failed",
-                )
-        if any_ok:
-            await daemon.index_approved(approved)
-        return results
-
-    results = asyncio.run(_do_push())
-    for name, ok in results:
-        status = "OK" if ok else "FAILED (queued for retry)"
-        typer.echo(f"  → {name}: {status}")
-
-
-@app.command("policy")
-def policy_edit(
-    subscriber: Annotated[str, typer.Argument(help="Subscriber ID or name")],
-):
-    """Open the sharing policy for a subscriber in your default editor."""
-    import os
-    import subprocess
-    from ghost_daemon import config as _cfg_mod
-    from ghost_daemon.subscribers.registry import SubscriberRegistry
-    from ghost_daemon.approval.policy import load_policy, save_policy
-
-    cfg = _cfg_mod.load()
-    registry = SubscriberRegistry(cfg.sqlite_path)
-
-    row = registry.get(subscriber) or registry.get_by_name(subscriber)
-    if not row:
-        typer.echo(f"Subscriber {subscriber!r} not found.", err=True)
-        raise typer.Exit(1)
-
-    policy = load_policy(row.id, cfg.vantage_dir)
-    policy_path = save_policy(policy, cfg.vantage_dir)
-
-    editor = os.environ.get("EDITOR", "notepad" if sys.platform == "win32" else "nano")
-    typer.echo(f"Opening policy for '{row.name}' in {editor}...")
-    subprocess.call([editor, str(policy_path)])
-
 
 @app.command("commit-report")
 def commit_report(
@@ -917,7 +508,7 @@ def commit_report(
     daemon = GhostDaemon(cfg)
 
     repo_path = Path(repo).resolve() if repo else Path(os.getcwd())
-    agent = CommitAgent(cfg, daemon.llm, daemon.tailer, qdrant=daemon.qdrant, edits=daemon.edits)
+    agent = CommitAgent(cfg, daemon.llm, daemon.collect_recent_turns, qdrant=daemon.qdrant, edits=daemon.edits)
 
     async def _run():
         draft = await agent.run(repo_path, commit_sha=sha or None)
@@ -949,7 +540,7 @@ def pr_draft(
     daemon = GhostDaemon(cfg)
 
     repo_path = Path(repo).resolve() if repo else Path(os.getcwd())
-    agent = PRAgent(cfg, daemon.llm, daemon.tailer)
+    agent = PRAgent(cfg, daemon.llm, daemon.collect_recent_turns)
 
     async def _run():
         draft = await agent.run(repo_path, base_branch=base)
@@ -980,7 +571,7 @@ def standup(
     daemon = GhostDaemon(cfg)
 
     since_dt = _parse_since(since)
-    agent = StandupAgent(cfg, daemon.llm, daemon.project_map, daemon.tailer, edits=daemon.edits)
+    agent = StandupAgent(cfg, daemon.llm, daemon.project_map, daemon.collect_recent_turns, edits=daemon.edits)
 
     async def _run():
         draft = await agent.run(since=since_dt)
@@ -993,487 +584,6 @@ def standup(
 
     if open_ui:
         _open_or_start_ui(url, cfg, daemon)
-
-
-hook_app = typer.Typer(help="Manage the Vantage git post-commit hook.")
-app.add_typer(hook_app, name="hook")
-
-
-@hook_app.command("install")
-def hook_install(
-    repo: Annotated[str, typer.Argument(help="Path to git repo (default: cwd)")] = "",
-):
-    """Install the Vantage post-commit hook in a git repository."""
-    from ghost_daemon.watchers.git_hook import install, is_installed
-    import os
-
-    repo_path = Path(repo).resolve() if repo else Path(os.getcwd())
-    if not (repo_path / ".git").exists():
-        typer.echo(f"Not a git repository: {repo_path}", err=True)
-        raise typer.Exit(1)
-
-    if is_installed(repo_path):
-        typer.echo(f"Hook already installed in {repo_path / '.git' / 'hooks' / 'post-commit'}")
-        return
-
-    hook_path = install(repo_path)
-    typer.echo(f"Hook installed: {hook_path}")
-    typer.echo("After each git commit, a draft commit report will be enqueued in 'vantage-ghost review'.")
-
-
-@hook_app.command("status")
-def hook_status(
-    repo: Annotated[str, typer.Argument(help="Path to git repo (default: cwd)")] = "",
-):
-    """Check whether the Vantage post-commit hook is installed."""
-    from ghost_daemon.watchers.git_hook import is_installed
-    import os
-
-    repo_path = Path(repo).resolve() if repo else Path(os.getcwd())
-    installed = is_installed(repo_path)
-    status = "installed" if installed else "not installed"
-    typer.echo(f"Vantage post-commit hook: {status} ({repo_path})")
-
-
-@hook_app.command("uninstall")
-def hook_uninstall(
-    repo: Annotated[str, typer.Argument(help="Path to git repo (default: cwd)")] = "",
-):
-    """Remove the Vantage post-commit hook from a git repository."""
-    from ghost_daemon.watchers.git_hook import is_installed
-    import os
-
-    repo_path = Path(repo).resolve() if repo else Path(os.getcwd())
-    hook_path = repo_path / ".git" / "hooks" / "post-commit"
-    if not hook_path.exists():
-        typer.echo("No post-commit hook found.")
-        return
-    if not is_installed(repo_path):
-        typer.echo("The existing post-commit hook was not installed by Vantage — leaving it untouched.")
-        return
-    hook_path.unlink()
-    typer.echo(f"Vantage post-commit hook removed from {hook_path}")
-
-
-service_app = typer.Typer(help="Install or remove the Vantage background service.")
-app.add_typer(service_app, name="service")
-
-
-@service_app.command("install")
-def service_install(
-    mode: Annotated[str, typer.Option(help="Installer type: auto, windows, systemd, launchd")] = "auto",
-):
-    """Register vantage-ghost run as a background service / scheduled task."""
-
-    resolved = mode
-    if mode == "auto":
-        if sys.platform == "win32":
-            resolved = "windows"
-        elif sys.platform == "darwin":
-            resolved = "launchd"
-        else:
-            resolved = "systemd"
-
-    if resolved == "windows":
-        _service_install_windows()
-    elif resolved == "systemd":
-        _service_install_systemd()
-    elif resolved == "launchd":
-        _service_install_launchd()
-    else:
-        typer.echo(f"Unknown mode {resolved!r}. Choose: windows, systemd, launchd.", err=True)
-        raise typer.Exit(1)
-
-
-@service_app.command("uninstall")
-def service_uninstall(
-    mode: Annotated[str, typer.Option(help="Installer type: auto, windows, systemd, launchd")] = "auto",
-):
-    """Remove the Vantage background service registration."""
-
-    resolved = mode
-    if mode == "auto":
-        if sys.platform == "win32":
-            resolved = "windows"
-        elif sys.platform == "darwin":
-            resolved = "launchd"
-        else:
-            resolved = "systemd"
-
-    if resolved == "windows":
-        _service_uninstall_windows()
-    elif resolved == "systemd":
-        _service_uninstall_systemd()
-    elif resolved == "launchd":
-        _service_uninstall_launchd()
-    else:
-        typer.echo(f"Unknown mode {resolved!r}. Choose: windows, systemd, launchd.", err=True)
-        raise typer.Exit(1)
-
-
-@service_app.command("status")
-def service_status():
-    """Check whether the Vantage service is installed and running."""
-    import subprocess
-
-    if sys.platform == "win32":
-        import winreg
-        try:
-            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, _WIN_RUN_KEY, 0, winreg.KEY_READ)
-            value, _ = winreg.QueryValueEx(key, _WIN_VALUE_NAME)
-            winreg.CloseKey(key)
-            typer.echo(f"Vantage daemon: registered in HKCU Run key.")
-            typer.echo(f"  Command: {value}")
-        except FileNotFoundError:
-            typer.echo("Vantage daemon: not registered (use 'vantage-ghost service install').")
-    elif sys.platform == "darwin":
-        plist = Path.home() / "Library" / "LaunchAgents" / "com.vantage.ghost.plist"
-        installed = plist.exists()
-        typer.echo(f"launchd plist {'installed' if installed else 'not found'}: {plist}")
-    else:
-        unit = Path.home() / ".config" / "systemd" / "user" / "vantage.service"
-        installed = unit.exists()
-        typer.echo(f"systemd unit {'installed' if installed else 'not found'}: {unit}")
-        if installed:
-            import subprocess
-            r = subprocess.run(
-                ["systemctl", "--user", "is-active", "vantage.service"],
-                capture_output=True, text=True,
-            )
-            typer.echo(f"  status: {r.stdout.strip()}")
-
-
-_WIN_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
-_WIN_VALUE_NAME = "VantageGhostDaemon"
-
-
-def _service_install_windows() -> None:
-    import shutil
-    import winreg
-
-    vantage_exe = shutil.which("vantage-ghost") or shutil.which("vantage")
-    if not vantage_exe:
-        typer.echo("Could not find vantage-ghost on PATH.", err=True)
-        raise typer.Exit(1)
-
-    command = f'"{vantage_exe}" run'
-    key = winreg.OpenKey(
-        winreg.HKEY_CURRENT_USER,
-        _WIN_RUN_KEY,
-        0,
-        winreg.KEY_SET_VALUE,
-    )
-    winreg.SetValueEx(key, _WIN_VALUE_NAME, 0, winreg.REG_SZ, command)
-    winreg.CloseKey(key)
-
-    typer.echo("Vantage daemon registered in HKCU Run key.")
-    typer.echo("It will start automatically at your next login.")
-    typer.echo(f"Command: {command}")
-
-
-def _service_uninstall_windows() -> None:
-    import winreg
-
-    try:
-        key = winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER,
-            _WIN_RUN_KEY,
-            0,
-            winreg.KEY_SET_VALUE,
-        )
-        winreg.DeleteValue(key, _WIN_VALUE_NAME)
-        winreg.CloseKey(key)
-        typer.echo("Vantage daemon removed from HKCU Run key.")
-    except FileNotFoundError:
-        typer.echo("Vantage Run key entry not found — nothing to remove.")
-
-
-def _service_install_systemd() -> None:
-    import shutil as _shutil
-    exe = _shutil.which("vantage-ghost") or _shutil.which("vantage")
-    if not exe:
-        typer.echo("vantage-ghost not found on PATH.", err=True)
-        raise typer.Exit(1)
-
-    unit_dir = Path.home() / ".config" / "systemd" / "user"
-    unit_dir.mkdir(parents=True, exist_ok=True)
-    unit_path = unit_dir / "vantage.service"
-    unit_path.write_text(
-        f"[Unit]\nDescription=Vantage Ghost Daemon\nAfter=graphical-session.target\n\n"
-        f"[Service]\nExecStart={exe} run\nRestart=on-failure\nRestartSec=5\n\n"
-        f"[Install]\nWantedBy=default.target\n",
-        encoding="utf-8",
-    )
-    import subprocess
-    subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
-    subprocess.run(["systemctl", "--user", "enable", "--now", "vantage.service"], check=False)
-    typer.echo(f"systemd user service installed: {unit_path}")
-    typer.echo("It will start automatically at login. Running now.")
-
-
-def _service_uninstall_systemd() -> None:
-    import subprocess
-    subprocess.run(["systemctl", "--user", "disable", "--now", "vantage.service"], check=False)
-    unit_path = Path.home() / ".config" / "systemd" / "user" / "vantage.service"
-    if unit_path.exists():
-        unit_path.unlink()
-        typer.echo(f"Removed: {unit_path}")
-    subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
-    typer.echo("systemd user service uninstalled.")
-
-
-def _service_install_launchd() -> None:
-    import shutil as _shutil
-    exe = _shutil.which("vantage-ghost") or _shutil.which("vantage")
-    if not exe:
-        typer.echo("vantage-ghost not found on PATH.", err=True)
-        raise typer.Exit(1)
-
-    agents_dir = Path.home() / "Library" / "LaunchAgents"
-    agents_dir.mkdir(parents=True, exist_ok=True)
-    plist_path = agents_dir / "com.vantage.ghost.plist"
-    plist_path.write_text(
-        f"""<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
-  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>com.vantage.ghost</string>
-  <key>ProgramArguments</key>
-  <array><string>{exe}</string><string>run</string></array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-</dict>
-</plist>""",
-        encoding="utf-8",
-    )
-    import subprocess
-    subprocess.run(["launchctl", "load", str(plist_path)], check=False)
-    typer.echo(f"launchd agent installed: {plist_path}")
-    typer.echo("The daemon will start now and at every login.")
-
-
-def _service_uninstall_launchd() -> None:
-    import subprocess
-    plist_path = Path.home() / "Library" / "LaunchAgents" / "com.vantage.ghost.plist"
-    if plist_path.exists():
-        subprocess.run(["launchctl", "unload", str(plist_path)], check=False)
-        plist_path.unlink()
-        typer.echo(f"Removed: {plist_path}")
-    else:
-        typer.echo("launchd plist not found — nothing to remove.")
-
-
-github_app = typer.Typer(help="GitHub integration — post PR drafts, ingest review comments.")
-app.add_typer(github_app, name="github")
-
-
-def _github_client(cfg):
-    """Build a GithubClient from config, raising Exit if token is missing."""
-    import os
-    from ghost_daemon.integrations.github import GithubClient
-
-    token = os.environ.get(cfg.github.token_env, "")
-    if not token:
-        typer.echo(
-            f"GitHub token not found. Set {cfg.github.token_env!r} in your environment "
-            f"or run: vantage-ghost key {cfg.github.token_env} --value <token>",
-            err=True,
-        )
-        raise typer.Exit(1)
-    return GithubClient(token=token, default_repo=cfg.github.repo)
-
-
-@github_app.command("post-pr")
-def github_post_pr(
-    draft_id: Annotated[str, typer.Argument(help="Draft ID of an approved pr_draft")],
-    repo: Annotated[str, typer.Option("--repo", "-r", help="GitHub repo 'owner/repo' (overrides config)")] = "",
-    pr: Annotated[int, typer.Option("--pr", "-n", help="PR number (auto-detected from branch if omitted)")] = 0,
-):
-    """Post an approved PR draft to GitHub as the PR description."""
-    from ghost_daemon import config as _cfg_mod
-    from ghost_daemon.daemon import GhostDaemon
-
-    cfg = _cfg_mod.load()
-    daemon = GhostDaemon(cfg)
-
-    row = daemon.store.get_draft(draft_id)
-    if not row:
-        typer.echo(f"Draft {draft_id!r} not found.", err=True)
-        raise typer.Exit(1)
-    if row.artifact_type != "pr_draft":
-        typer.echo(f"Draft {draft_id!r} is a {row.artifact_type!r}, not a pr_draft.", err=True)
-        raise typer.Exit(1)
-    if row.status not in ("approved", "pending"):
-        typer.echo(f"Draft status is {row.status!r}. Only approved or pending drafts can be posted.", err=True)
-        raise typer.Exit(1)
-
-    import json as _json
-    payload = _json.loads(row.edited_payload_json or row.payload_json)
-    title = payload.get("title", "")
-    _parts = []
-    if payload.get("summary"):
-        _parts.append(f"## Summary\n\n{payload['summary']}")
-    if payload.get("rationale"):
-        _parts.append(f"## Rationale\n\n{payload['rationale']}")
-    if payload.get("test_notes"):
-        _parts.append(f"## Testing\n\n{payload['test_notes']}")
-    if payload.get("risk_notes"):
-        _parts.append(f"## Risk\n\n{payload['risk_notes']}")
-    body = "\n\n".join(_parts) or payload.get("summary", "") or "(no description)"
-
-    github = _github_client(cfg)
-    effective_repo = repo or cfg.github.repo
-
-    async def _run():
-        pr_number = pr
-        if not pr_number:
-            branch = payload.get("branch", "")
-            if branch:
-                typer.echo(f"Auto-detecting PR for branch {branch!r} …")
-                pr_data = await github.find_pr_for_branch(branch, repo=effective_repo)
-                if pr_data:
-                    pr_number = pr_data["number"]
-                    typer.echo(f"Found PR #{pr_number}: {pr_data.get('title', '')}")
-                else:
-                    typer.echo("No open PR found for this branch. Pass --pr <number> to specify.", err=True)
-                    raise typer.Exit(1)
-            else:
-                typer.echo("Branch not found in draft — pass --pr <number>.", err=True)
-                raise typer.Exit(1)
-
-        ok = await github.update_pr_body(pr_number, body=body, repo=effective_repo)
-        if ok:
-            typer.echo(f"PR #{pr_number} description updated.")
-        else:
-            typer.echo(f"Failed to update PR #{pr_number}. Check token permissions.", err=True)
-            raise typer.Exit(1)
-
-    asyncio.run(_run())
-
-
-@github_app.command("ingest-reviews")
-def github_ingest_reviews(
-    repo: Annotated[str, typer.Option("--repo", "-r", help="GitHub repo 'owner/repo'")] = "",
-    pr: Annotated[int, typer.Option("--pr", "-n", help="PR number to fetch reviews for")] = 0,
-    all_open: Annotated[bool, typer.Option("--all-open", help="Fetch reviews from all open PRs")] = False,
-):
-    """Fetch PR review comments from GitHub and store them in Qdrant for digest context."""
-    from ghost_daemon import config as _cfg_mod
-    from ghost_daemon.daemon import GhostDaemon
-
-    cfg = _cfg_mod.load()
-    daemon = GhostDaemon(cfg)
-
-    if not daemon.qdrant:
-        typer.echo("Qdrant is not available — review ingestion requires vector storage.", err=True)
-        raise typer.Exit(1)
-
-    github = _github_client(cfg)
-    effective_repo = repo or cfg.github.repo
-    if not effective_repo:
-        typer.echo("Specify --repo owner/repo or set github.repo in config.toml.", err=True)
-        raise typer.Exit(1)
-
-    async def _run():
-        pr_numbers: list[int] = []
-        if all_open:
-            prs = await github.list_open_prs(repo=effective_repo)
-            pr_numbers = [p["number"] for p in prs]
-            typer.echo(f"Found {len(pr_numbers)} open PR(s): {pr_numbers}")
-        elif pr:
-            pr_numbers = [pr]
-        else:
-            typer.echo("Specify --pr <number> or --all-open.", err=True)
-            raise typer.Exit(1)
-
-        from vantage.schemas import IncrementalSummary
-
-        # Try to build an embedder for semantic search later
-        _embedder = None
-        try:
-            from ghost_daemon.models.providers.ollama import OllamaProvider
-            _embedder = OllamaProvider(
-                model=cfg.embeddings.model,
-                endpoint=cfg.embeddings.endpoint,
-                embed_model=cfg.embeddings.model,
-            )
-        except Exception:
-            pass
-
-        _ZERO_VEC = [0.0] * 768
-
-        async def _embed(text: str) -> list[float]:
-            if _embedder is None:
-                return _ZERO_VEC
-            try:
-                return await _embedder.embed(text)
-            except Exception:
-                return _ZERO_VEC
-
-        total = 0
-        for pr_num in pr_numbers:
-            reviews = await github.fetch_pr_reviews(pr_num, repo=effective_repo)
-            comments = await github.fetch_pr_review_comments(pr_num, repo=effective_repo)
-            texts: list[tuple[str, list[str]]] = []
-            for r in reviews:
-                if r.get("body"):
-                    author = r.get("user", {}).get("login", "unknown")
-                    state = r.get("state", "")
-                    text = f"PR #{pr_num} {state} review by @{author}: {r['body']}"
-                    texts.append((text, ["github", "pr_review", f"pr_{pr_num}"]))
-            for c in comments:
-                if c.get("body"):
-                    author = c.get("user", {}).get("login", "unknown")
-                    path = c.get("path", "")
-                    text = f"PR #{pr_num} inline comment by @{author} on {path}: {c['body']}"
-                    texts.append((text, ["github", "pr_comment", f"pr_{pr_num}"]))
-
-            for text, tags in texts:
-                vector = await _embed(text)
-                summary = IncrementalSummary(
-                    developer_id=cfg.developer_id,
-                    scope=f"github:{effective_repo}:pr{pr_num}",
-                    source_refs=[f"github:{effective_repo}/{pr_num}"],
-                    text=text[:2000],
-                    tags=tags,
-                )
-                await daemon.qdrant.upsert(summary, vector)
-            total += len(texts)
-            typer.echo(f"  PR #{pr_num}: ingested {len(texts)} review(s)")
-
-        typer.echo(f"\nTotal review documents ingested: {total}")
-
-    asyncio.run(_run())
-
-
-@github_app.command("list-prs")
-def github_list_prs(
-    repo: Annotated[str, typer.Option("--repo", "-r", help="GitHub repo 'owner/repo'")] = "",
-):
-    """List open PRs in the configured repository."""
-    from ghost_daemon import config as _cfg_mod
-
-    cfg = _cfg_mod.load()
-    github = _github_client(cfg)
-    effective_repo = repo or cfg.github.repo
-    if not effective_repo:
-        typer.echo("Specify --repo owner/repo or set github.repo in config.toml.", err=True)
-        raise typer.Exit(1)
-
-    async def _run():
-        prs = await github.list_open_prs(repo=effective_repo)
-        if not prs:
-            typer.echo("No open PRs.")
-            return
-        typer.echo(f"{'#':<6} {'BRANCH':<35} TITLE")
-        typer.echo("-" * 70)
-        for p in prs:
-            branch = p.get("head", {}).get("ref", "")
-            title = p.get("title", "")[:50]
-            typer.echo(f"{p['number']:<6} {branch:<35} {title}")
-
-    asyncio.run(_run())
 
 
 @app.command("update-check")
@@ -1755,7 +865,7 @@ repo = ""
         daemon = GhostDaemon(cfg)
         period_start = _parse_since("monday")
         period_end = datetime.now(timezone.utc).replace(tzinfo=None)
-        agent = DigestAgent(cfg, daemon.llm, daemon.project_map, daemon.tailer, qdrant=daemon.qdrant, edits=daemon.edits)
+        agent = DigestAgent(cfg, daemon.llm, daemon.project_map, daemon.collect_recent_turns, qdrant=daemon.qdrant, edits=daemon.edits)
 
         async def _run():
             draft = await agent.run(period_start, period_end)
@@ -1840,6 +950,71 @@ def main():
         except (AttributeError, OSError):
             pass
     app()
+
+
+@app.command("backup")
+def backup(
+    out: Annotated[str, typer.Option("--out", "-o", help="Output directory for backup archive")] = "",
+    no_archive: Annotated[bool, typer.Option("--no-archive", help="Keep backup as directory instead of .tar.gz")] = False,
+):
+    """Create a complete backup of ghost-daemon state (SQLite + Qdrant).
+
+    The backup includes:
+      - vantage.db (drafts, subscribers, token history, scrubber data)
+      - Qdrant collections (vantage_summaries, vantage_approved)
+
+    Output is a timestamped .tar.gz archive by default.
+    """
+    from pathlib import Path
+    from ghost_daemon import config as _cfg_mod
+    from ghost_daemon.storage.qdrant_store import QdrantStore
+    from ghost_daemon.storage.backup import backup_all
+
+    cfg = _cfg_mod.load()
+
+    out_dir = Path(out) if out else _cfg_mod._vantage_dir()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    qdrant = QdrantStore(cfg.qdrant.url) if cfg.qdrant.enabled else None
+
+    archive_path = backup_all(
+        sqlite_db=_cfg_mod._vantage_dir() / "vantage.db",
+        qdrant_store=qdrant,
+        out_dir=out_dir,
+        archive=not no_archive,
+    )
+    typer.echo(f"Backup complete: {archive_path}")
+
+
+@app.command("restore")
+def restore(
+    source: Annotated[str, typer.Argument(help="Path to backup archive (.tar.gz) or backup directory")],
+    work_dir: Annotated[str, typer.Option("--work-dir", "-w", help="Temporary directory for extraction")] = "",
+):
+    """Restore ghost-daemon state from a backup.
+
+    The backup can be a .tar.gz archive or an extracted backup directory.
+    This will overwrite the current vantage.db and Qdrant collections.
+    """
+    from pathlib import Path
+    from ghost_daemon import config as _cfg_mod
+    from ghost_daemon.storage.qdrant_store import QdrantStore
+    from ghost_daemon.storage.backup import restore_all
+
+    cfg = _cfg_mod.load()
+
+    src = Path(source)
+    work = Path(work_dir) if work_dir else (cfg.config_dir / "restore_tmp")
+
+    qdrant = QdrantStore(cfg.qdrant.url) if cfg.qdrant.enabled else None
+
+    restore_all(
+        source=src,
+        sqlite_db=_cfg_mod._vantage_dir() / "vantage.db",
+        qdrant_store=qdrant,
+        work_dir=work,
+    )
+    typer.echo("Restore complete")
 
 
 if __name__ == "__main__":

@@ -365,7 +365,7 @@ def make_router(
     notifications: list[NotificationConfig] | None = None,
     hub: "WSHub | None" = None,
 ) -> APIRouter:
-    r = APIRouter()
+    r = APIRouter(tags=["github"])
     delivery_ring: deque[str] = deque(maxlen=_DELIVERY_RING_CAP)
     _notifications = notifications or []
 

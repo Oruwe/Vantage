@@ -14,7 +14,6 @@ from ghost_daemon.insights import EditDiffStore, render_system_suffix, select_ex
 from ghost_daemon.models.registry import LLMProvider
 from ghost_daemon.redaction.scrubber import scrub
 from ghost_daemon.storage.qdrant_store import QdrantStore
-from ghost_daemon.watchers.session_tail import SessionTailer
 
 logger = logging.getLogger(__name__)
 
@@ -53,13 +52,13 @@ class CommitAgent:
         self,
         cfg: Config,
         llm: LLMProvider,
-        tailer: SessionTailer,
+        turn_collector,  # Callable[[int], Awaitable[list[Turn]]]
         qdrant: QdrantStore | None = None,
         edits: EditDiffStore | None = None,
     ) -> None:
         self._cfg = cfg
         self._llm = llm
-        self._tailer = tailer
+        self._turn_collector = turn_collector
         self._qdrant = qdrant
         self._edits = edits
         self._graph = self._build()
@@ -116,19 +115,10 @@ class CommitAgent:
 
     async def _collect_context(self, state: CommitState) -> dict:
         recent_turns: list[str] = []
-        for session_dir in self._cfg.resolved_session_dirs:
-            for jsonl in session_dir.rglob("*.jsonl"):
-                try:
-                    turns = await self._tailer.tail_recent(jsonl, n=20)
-                    recent_turns.extend(
-                        f"[{t.role}] {t.content_excerpt}" for t in turns
-                    )
-                    if len(recent_turns) > 60:
-                        break
-                except Exception:
-                    continue
-            if len(recent_turns) > 60:
-                break
+        all_turns = await self._turn_collector(limit_per_source=20)
+        recent_turns.extend(
+            f"[{t.role}] {t.content_excerpt}" for t in all_turns
+        )
         return {"session_context": "\n".join(recent_turns[-60:])}
 
     async def _scrub(self, state: CommitState) -> dict:

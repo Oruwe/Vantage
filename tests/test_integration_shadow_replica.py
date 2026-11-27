@@ -21,6 +21,7 @@ import hashlib
 import hmac as _hmac
 import json
 import secrets
+import time as _time
 from datetime import datetime, timezone
 
 import pytest
@@ -77,6 +78,7 @@ def _dev_headers(body: bytes) -> dict:
     return {
         "Authorization": f"Bearer {DEV_SUB_TOKEN}",
         "X-Vantage-Signature": sig,
+        "X-Vantage-Timestamp": str(int(_time.time())),
         "Content-Type": "application/json",
     }
 
@@ -105,7 +107,7 @@ def test_health_reports_trusted_dev_count(client):
 
 
 def test_metrics_is_prometheus_text(client):
-    r = client.get("/metrics")
+    r = client.get("/metrics", headers=_mgr())
     assert r.status_code == 200
     # Prometheus-format bodies always include at least one TYPE line
     text = r.text

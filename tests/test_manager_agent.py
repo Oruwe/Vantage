@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import tempfile
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -26,13 +28,21 @@ from fastapi.testclient import TestClient
 
 @pytest.fixture
 def replica_tmp(monkeypatch):
-    with tempfile.TemporaryDirectory() as td:
-        tmp = Path(td)
-        monkeypatch.setattr(
-            "shadow_replica.config._replica_config_dir",
-            lambda: tmp,
-        )
-        yield tmp
+    # Use a unique subdirectory in system temp that we don't auto-cleanup
+    # (Windows locks SQLite files briefly after close, causing cleanup failures)
+    base = Path(tempfile.gettempdir()) / f"vantage_test_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    base.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(
+        "shadow_replica.config._replica_config_dir",
+        lambda: base,
+    )
+    yield base
+    # Best-effort cleanup; ignore Windows file locks
+    try:
+        import shutil
+        shutil.rmtree(base, ignore_errors=True)
+    except Exception:
+        pass
 
 
 @pytest.fixture
@@ -48,6 +58,13 @@ def client(replica_tmp):
         c._cfg = cfg
         c._manager = cfg.manager_token
         yield c
+    # Explicitly close chat_memory to release SQLite file locks on Windows
+    try:
+        chat_memory = app.state.chat_memory
+        if chat_memory:
+            chat_memory.close()
+    except Exception:
+        pass
 
 
 def _auth(client, token: str | None = None):

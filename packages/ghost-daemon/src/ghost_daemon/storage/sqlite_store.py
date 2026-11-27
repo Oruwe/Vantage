@@ -7,6 +7,8 @@ from typing import Any
 
 from sqlmodel import Field, Session, SQLModel, create_engine, select
 
+from ghost_daemon.storage.migrations import migrate
+
 
 class DigestDraftRow(SQLModel, table=True):
     __tablename__ = "digest_drafts"
@@ -27,6 +29,8 @@ class DigestDraftRow(SQLModel, table=True):
 class SQLiteStore:
     def __init__(self, db_path: Path) -> None:
         db_path.parent.mkdir(parents=True, exist_ok=True)
+        # Run migrations (idempotent) before creating SQLModel tables.
+        migrate(db_path)
         self._engine = create_engine(f"sqlite:///{db_path}", echo=False)
         SQLModel.metadata.create_all(self._engine)
 

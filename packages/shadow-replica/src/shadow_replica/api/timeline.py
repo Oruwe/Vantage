@@ -14,7 +14,7 @@ logger = logging.getLogger(__name__)
 
 
 def make_router(store: ReceivedStore, trusted_devs: list) -> APIRouter:
-    r = APIRouter()
+    r = APIRouter(tags=["timeline"])
 
     @r.get("/v1/timeline/{developer_id}")
     async def get_timeline(

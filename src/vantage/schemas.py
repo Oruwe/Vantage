@@ -20,12 +20,36 @@ def _utcnow() -> datetime:
 
 
 class Channel(str, Enum):
+    """Delivery channels.
+
+    These values double as artifact types in several places (the push router
+    selects subscribers by ``approved.artifact_type``), so the enum must stay
+    in sync with the artifact-type vocabulary. ``BUG_RESOLUTION`` and
+    ``GITHUB_EVENT`` were missing and caused ``ValueError`` crashes whenever a
+    subscriber or policy used them.
+    """
+
     WEEKLY_DIGEST = "weekly_digest"
     COMMIT_REPORT = "commit_report"
     STANDUP = "standup"
     PR_DRAFT = "pr_draft"
     LIVE_PROBE = "live_probe"
     QUICK_NOTE = "quick_note"
+    BUG_RESOLUTION = "bug_resolution"
+    GITHUB_EVENT = "github_event"
+
+
+def parse_channel(value: str) -> "Channel | None":
+    """Coerce a stored/config string to a Channel, or None if unknown.
+
+    Unknown values are skipped rather than raising: one stale channel in a
+    policy file or subscriber row must not take down the whole daemon. Skipping
+    is fail-closed — an unrecognised channel is simply never granted.
+    """
+    try:
+        return Channel(value)
+    except ValueError:
+        return None
 
 
 class RedactionLevel(str, Enum):
@@ -441,6 +465,7 @@ class ChatConversation(BaseModel):
     created_at: datetime = Field(default_factory=_utcnow)
     last_turn_at: datetime = Field(default_factory=_utcnow)
     turn_count: int = 0
+    model_used: str = "unknown"
 
 
 class AuditEntry(BaseModel):

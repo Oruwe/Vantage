@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 def make_router(hub: "WSHub", store: "ReceivedStore", trusted_devs: list, bus=None) -> APIRouter:
     # bus is accepted for symmetry; hub.probe() already publishes probe envelopes.
-    r = APIRouter()
+    r = APIRouter(tags=["probe"])
 
     @r.post("/v1/probe/{developer_id}")
     async def probe(developer_id: str, request: Request):

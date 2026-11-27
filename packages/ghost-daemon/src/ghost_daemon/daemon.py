@@ -4,6 +4,7 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 
 import uvicorn
 
@@ -86,6 +87,8 @@ from ghost_daemon.subscribers.registry import SubscriberRegistry
 from ghost_daemon.ui.local_app import build_app
 from ghost_daemon.watchers.project_map import ProjectMap
 from ghost_daemon.watchers.session_tail import SessionTailer
+from ghost_daemon.watchers.opencode_tail import OpenCodeTailer, AiderTailer
+from vantage.schemas import Turn
 
 logger = logging.getLogger(__name__)
 
@@ -129,6 +132,8 @@ class GhostDaemon:
         self.audit_log = AuditLog(cfg.audit_dir, cfg.audit.retention_days)
         self.project_map = ProjectMap(cfg)
         self.tailer = SessionTailer(cfg.state_dir)
+        self.opencode_tailer = OpenCodeTailer(cfg.state_dir)
+        self.aider_tailer = AiderTailer(cfg.state_dir)
         self.llm = build_from_config(cfg)
         self.edits = EditDiffStore(cfg.vantage_dir / "edits")
         self.scrubber_hits = ScrubberHitStore(cfg.sqlite_path)
@@ -168,6 +173,67 @@ class GhostDaemon:
             self.cfg.ui.port,
         )
 
+    async def collect_recent_turns(self, limit_per_source: int = 60) -> list[Turn]:
+        """Collect recent turns from all supported session sources.
+
+        Sources:
+        - JSONL files in resolved_session_dirs (Claude Code, Codex)
+        - Open Code SQLite database
+        - Aider chat history JSONL files
+        """
+        turns: list[Turn] = []
+
+        # 1. JSONL files (Claude Code, Codex)
+        for session_dir in self.cfg.resolved_session_dirs:
+            jsonl_files = sorted(
+                session_dir.rglob("*.jsonl"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for jsonl in jsonl_files[:3]:
+                try:
+                    turns.extend(await self.tailer.tail_recent(jsonl, n=limit_per_source))
+                except Exception as exc:
+                    logger.warning("Could not tail %s: %s", jsonl.name, exc)
+                if len(turns) >= limit_per_source:
+                    break
+            if len(turns) >= limit_per_source:
+                break
+
+        # 2. Open Code sessions
+        try:
+            session_ids = self.opencode_tailer.list_sessions()
+            for session_id in session_ids:
+                turns.extend(await self.opencode_tailer.tail_recent(session_id, n=limit_per_source))
+                if len(turns) >= limit_per_source:
+                    break
+        except Exception as exc:
+            logger.warning("Could not read Open Code sessions: %s", exc)
+
+        # 3. Aider chat history files (look in project roots)
+        # Aider typically stores history in .aider.chat.history.json or similar
+        for project_root in self.cfg.project_roots:
+            project_path = Path(project_root).expanduser()
+            if not project_path.exists():
+                continue
+            for history_file in project_path.rglob("*.aider.chat.history.json"):
+                try:
+                    turns.extend(await self.aider_tailer.tail_recent(history_file, n=limit_per_source))
+                except Exception as exc:
+                    logger.warning("Could not tail Aider history %s: %s", history_file.name, exc)
+                if len(turns) >= limit_per_source:
+                    break
+            # Also check for .aider.history.json
+            for history_file in project_path.rglob(".aider.history.json"):
+                try:
+                    turns.extend(await self.aider_tailer.tail_recent(history_file, n=limit_per_source))
+                except Exception as exc:
+                    logger.warning("Could not tail Aider history %s: %s", history_file.name, exc)
+                if len(turns) >= limit_per_source:
+                    break
+
+        return turns
+
     async def run_forever(self) -> None:
         await self.start()
 
@@ -179,8 +245,8 @@ class GhostDaemon:
             from ghost_daemon.agents.probe_agent import ProbeAgent
             from ghost_daemon.transport.ws_client import WSClient
 
-            probe_agent = ProbeAgent(self.cfg, self.llm, self.tailer, store=self.store)
-            discovery_agent = DiscoveryAgent(self.cfg, self.llm, self.tailer)
+            probe_agent = ProbeAgent(self.cfg, self.llm, self.collect_recent_turns, store=self.store)
+            discovery_agent = DiscoveryAgent(self.cfg, self.llm, self.collect_recent_turns)
             machine_id = self.cfg.machine_id
 
             for row in live_probe_subs:
@@ -193,7 +259,7 @@ class GhostDaemon:
                 client = WSClient(
                     identity, self.cfg.developer_id, machine_id,
                     probe_agent, discovery_agent=discovery_agent,
-                    tailer=self.tailer, cfg=self.cfg,
+                    turn_collector=self.collect_recent_turns, cfg=self.cfg,
                     on_connect=self._make_on_connect(identity.subscriber_id),
                     on_disconnect=_on_disconnect,
                 )

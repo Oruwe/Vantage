@@ -123,6 +123,12 @@ class Config:
         codex_dir = Path.home() / ".codex" / "sessions"
         if codex_dir.exists():
             dirs.append(codex_dir)
+        # Open Code sessions
+        opencode_dir = Path.home() / ".local" / "share" / "opencode"
+        if opencode_dir.exists():
+            dirs.append(opencode_dir)
+        # Aider chat history files (typically in project dirs)
+        # We'll handle Aider files directly in the tailer
         return dirs
 
 

@@ -1,8 +1,9 @@
-"""Phase 3 — dashboard chat UI (static assertions on index.html).
+"""Phase 3 — dashboard chat UI (static assertions on index.html + app.js).
 
-The SPA is a single-file vanilla-JS app. We verify the Agent view is wired
-correctly without spinning up a headless browser: nav entry, routing hook,
-render function, SSE fetch call, chunk handling, and keyboard shortcuts.
+The SPA was a single-file vanilla-JS app; JS is now split to app.js.
+We verify the Agent view is wired correctly without spinning up a headless
+browser: nav entry, routing hook, render function, SSE fetch call, chunk
+handling, and keyboard shortcuts.
 """
 from __future__ import annotations
 
@@ -10,12 +11,21 @@ from pathlib import Path
 
 import pytest
 
-_INDEX = Path(__file__).resolve().parents[1] / "packages" / "shadow-replica" / "src" / "shadow_replica" / "static" / "index.html"
+_STATIC = Path(__file__).resolve().parents[1] / "packages" / "shadow-replica" / "src" / "shadow_replica" / "static"
+_INDEX = _STATIC / "index.html"
+_APP_JS = _STATIC / "app.js"
 
 
 @pytest.fixture(scope="module")
 def html() -> str:
-    return _INDEX.read_text(encoding="utf-8")
+    # JS was extracted to app.js, CSS to app.css; combine for the same coverage.
+    return (
+        _INDEX.read_text(encoding="utf-8")
+        + "\n"
+        + _APP_JS.read_text(encoding="utf-8")
+        + "\n"
+        + (_STATIC / "app.css").read_text(encoding="utf-8")
+    )
 
 
 def test_agent_fab_entry_present(html):

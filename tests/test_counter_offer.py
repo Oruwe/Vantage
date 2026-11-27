@@ -18,6 +18,10 @@ class _FakeTailer:
         return []
 
 
+async def _fake_turn_collector(limit_per_source=15):
+    return []
+
+
 class _FakeCfg:
     def __init__(self, vantage_dir: Path):
         self.developer_id = "dev-under-test"
@@ -65,7 +69,7 @@ async def test_denied_probe_returns_counter_offer_with_last_commit(tmp_path):
     store = SQLiteStore(tmp_path / "ghost.sqlite")
     _seed_approved_commit(store, datetime(2026, 10, 24, 12, 0, 0), "refactor billing")
 
-    agent = ProbeAgent(cfg=_FakeCfg(vantage_dir), llm=None, tailer=_FakeTailer(), store=store)
+    agent = ProbeAgent(cfg=_FakeCfg(vantage_dir), llm=None, turn_collector=_fake_turn_collector, store=store)
     resp = await agent.run(ProbeRequest(subscriber_id=sub_id))
 
     assert resp.policy_decision == PolicyDecision.DENIED_BY_POLICY
@@ -85,7 +89,7 @@ async def test_denied_probe_returns_reason_only_when_no_history(tmp_path):
 
     store = SQLiteStore(tmp_path / "ghost.sqlite")  # empty
 
-    agent = ProbeAgent(cfg=_FakeCfg(vantage_dir), llm=None, tailer=_FakeTailer(), store=store)
+    agent = ProbeAgent(cfg=_FakeCfg(vantage_dir), llm=None, turn_collector=_fake_turn_collector, store=store)
     resp = await agent.run(ProbeRequest(subscriber_id=sub_id))
 
     assert resp.policy_decision == PolicyDecision.DENIED_BY_POLICY
@@ -111,7 +115,7 @@ async def test_hours_denial_names_hours_in_reason(tmp_path):
     )
 
     store = SQLiteStore(tmp_path / "ghost.sqlite")
-    agent = ProbeAgent(cfg=_FakeCfg(vantage_dir), llm=None, tailer=_FakeTailer(), store=store)
+    agent = ProbeAgent(cfg=_FakeCfg(vantage_dir), llm=None, turn_collector=_fake_turn_collector, store=store)
     resp = await agent.run(ProbeRequest(subscriber_id=sub_id))
 
     assert resp.policy_decision == PolicyDecision.DENIED_BY_POLICY

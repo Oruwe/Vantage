@@ -14,7 +14,7 @@ logger = logging.getLogger(__name__)
 
 
 def make_router(store: ReceivedStore, trusted_devs: list) -> APIRouter:
-    r = APIRouter()
+    r = APIRouter(tags=["dashboard"])
 
     @r.get("/v1/dashboard")
     async def get_dashboard(
