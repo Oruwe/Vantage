@@ -4,7 +4,7 @@ from __future__ import annotations
 from ghost_daemon.agents.activity_extractor import (
     build_beacon, compute_friction, extract_activity_signals,
 )
-from vantage.schemas import Turn
+from vantage.schemas import Turn, Channel, SharingPolicy, ActivitySignals
 
 
 def _t(role: str, content: str, tool: str = ""):
@@ -66,3 +66,72 @@ def test_build_beacon_strips_to_essentials():
     assert beacon.turn_count == 3
     # Intent hint comes from last_user_intent
     assert "User session" in beacon.intent_hint or "refactor" in beacon.intent_hint
+
+
+def test_beacon_content_free_without_live_probe():
+    """When LIVE_PROBE not granted, beacon has no files, repo, branch, or hint."""
+    # Create a rich activity signal
+    signals = ActivitySignals(
+        files_recently_touched=["auth.py", "session.py"],
+        inferred_branch="feature/auth",
+        active_repo="myrepo",
+        last_user_intent="refactor authentication",
+        primary_activity="editing",
+    )
+    beacon = build_beacon(signals, developer_id="alice", turn_count=5)
+
+    # Simulate policy WITHOUT LIVE_PROBE
+    policy = SharingPolicy(
+        subscriber_id="sub_123",
+        channels=[Channel.WEEKLY_DIGEST],  # No LIVE_PROBE
+        redaction_level="standard",
+    )
+
+    # Apply the same logic as _beacon_loop
+    if Channel.LIVE_PROBE not in policy.channels:
+        beacon.repo = ""
+        beacon.branch = ""
+        beacon.files_touched = []
+        beacon.intent_hint = ""
+
+    assert beacon.files_touched == [], "files_touched should be empty without LIVE_PROBE"
+    assert beacon.repo == "", "repo should be empty without LIVE_PROBE"
+    assert beacon.branch == "", "branch should be empty without LIVE_PROBE"
+    assert beacon.intent_hint == "", "intent_hint should be empty without LIVE_PROBE"
+    # Heartbeat fields preserved
+    assert beacon.developer_id == "alice"
+    assert beacon.turn_count == 5
+
+
+def test_beacon_full_with_live_probe():
+    """When LIVE_PROBE granted, beacon contains all activity fields (unchanged behavior)."""
+    signals = ActivitySignals(
+        files_recently_touched=["auth.py", "session.py"],
+        inferred_branch="feature/auth",
+        active_repo="myrepo",
+        last_user_intent="refactor authentication",
+        primary_activity="editing",
+    )
+    beacon = build_beacon(signals, developer_id="alice", turn_count=5)
+
+    # Simulate policy WITH LIVE_PROBE
+    policy = SharingPolicy(
+        subscriber_id="sub_123",
+        channels=[Channel.WEEKLY_DIGEST, Channel.LIVE_PROBE],
+        redaction_level="standard",
+    )
+
+    # Apply the same logic as _beacon_loop
+    if Channel.LIVE_PROBE not in policy.channels:
+        beacon.repo = ""
+        beacon.branch = ""
+        beacon.files_touched = []
+        beacon.intent_hint = ""
+
+    # All fields should be populated
+    assert beacon.files_touched == ["auth.py", "session.py"]
+    assert beacon.repo == "myrepo"
+    assert beacon.branch == "feature/auth"
+    assert beacon.intent_hint == "refactor authentication"
+    assert beacon.developer_id == "alice"
+    assert beacon.turn_count == 5

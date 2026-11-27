@@ -139,7 +139,7 @@ class Scheduler:
         since = (now - timedelta(days=1)).replace(hour=0, minute=0, second=0)
         agent = StandupAgent(
             self._cfg, self._daemon.llm,
-            self._daemon.project_map, self._daemon.tailer,
+            self._daemon.project_map, self._daemon.collect_recent_turns,
             edits=getattr(self._daemon, "edits", None),
         )
         draft = await agent.run(since=since)
@@ -152,7 +152,7 @@ class Scheduler:
         period_start = now - timedelta(days=7)
         agent = DigestAgent(
             self._cfg, self._daemon.llm,
-            self._daemon.project_map, self._daemon.tailer,
+            self._daemon.project_map, self._daemon.collect_recent_turns,
             qdrant=self._daemon.qdrant,
             edits=getattr(self._daemon, "edits", None),
         )

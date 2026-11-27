@@ -1,14 +1,14 @@
 from __future__ import annotations
 
-import time
 
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, APIConnectionError, APITimeoutError, RateLimitError, InternalServerError
 
 from ghost_daemon.metrics import (
-    embedder_duration_seconds, llm_call_duration_seconds, llm_calls_total,
+    embedder_duration_seconds, llm_calls_total,
     llm_tokens_total,
 )
 from ghost_daemon.models.providers._keychain import resolve_api_key
+from vantage.retry import with_retry, RetryPolicy
 
 # Pre-configured endpoints for known providers
 _ENDPOINTS: dict[str, tuple[str, str]] = {
@@ -28,11 +28,27 @@ class OpenAICompatProvider:
         endpoint: str,
         api_key_env: str,
         provider_name: str = "openai_compat",
+        retry_policy: RetryPolicy | None = None,
     ) -> None:
         api_key = resolve_api_key(api_key_env)
         self._model = model
         self._client = AsyncOpenAI(api_key=api_key, base_url=endpoint)
         self._provider = provider_name
+        self._retry_policy = retry_policy or RetryPolicy(
+            max_attempts=3,
+            base_delay=1.0,
+            max_delay=30.0,
+            jitter=0.2,
+            retry_exceptions=(
+                ConnectionError,
+                TimeoutError,
+                IOError,
+                APIConnectionError,
+                APITimeoutError,
+                RateLimitError,
+                InternalServerError,
+            ),
+        )
 
     @property
     def model_id(self) -> str:
@@ -40,8 +56,8 @@ class OpenAICompatProvider:
 
     async def complete(self, messages: list[dict], *, max_tokens: int = 600) -> str:
         provider, model, operation = self._provider, self._model, "chat.completions.create"
-        t0 = time.monotonic()
-        try:
+
+        async def _call() -> str:
             response = await self._client.chat.completions.create(
                 model=model,
                 messages=messages,  # type: ignore[arg-type]
@@ -59,15 +75,8 @@ class OpenAICompatProvider:
                 provider=provider, model=model, operation=operation, outcome="ok",
             ).inc()
             return response.choices[0].message.content or ""
-        except Exception:
-            llm_calls_total.labels(
-                provider=provider, model=model, operation=operation, outcome="error",
-            ).inc()
-            raise
-        finally:
-            llm_call_duration_seconds.labels(
-                provider=provider, model=model, operation=operation,
-            ).observe(time.monotonic() - t0)
+
+        return await with_retry(_call, policy=self._retry_policy)
 
     async def embed(self, text: str) -> list[float]:
         # xAI / most OpenAI-compat providers do not expose embeddings yet.

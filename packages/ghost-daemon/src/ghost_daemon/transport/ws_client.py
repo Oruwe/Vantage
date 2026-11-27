@@ -7,20 +7,32 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ghost_daemon.observability import use_trace_id
-from vantage.schemas import ProbeRequest
+from vantage.schemas import Channel, IntentBeacon, ProbeRequest, SharingPolicy
 
 if TYPE_CHECKING:
     from vantage.schemas import SubscriberIdentity
     from ghost_daemon.agents.discovery_agent import DiscoveryAgent
     from ghost_daemon.agents.probe_agent import ProbeAgent
     from ghost_daemon.config import Config
-    from ghost_daemon.watchers.session_tail import SessionTailer
 
 logger = logging.getLogger(__name__)
 
 _PING_INTERVAL = 30.0  # seconds
 _BEACON_INTERVAL = 45.0  # seconds — collision-detection cadence
 _FRICTION_INTERVAL = 600.0  # 10 minutes
+
+
+def apply_beacon_policy(beacon: IntentBeacon, policy: SharingPolicy) -> IntentBeacon:
+    """Strip activity fields from beacon when LIVE_PROBE not granted.
+
+    Preserves heartbeat fields: developer_id, turn_count, emitted_at, beacon_id.
+    """
+    if Channel.LIVE_PROBE not in policy.channels:
+        beacon.repo = ""
+        beacon.branch = ""
+        beacon.files_touched = []
+        beacon.intent_hint = ""
+    return beacon
 
 
 class WSClient:
@@ -42,7 +54,7 @@ class WSClient:
         machine_id: str,
         probe_agent: "ProbeAgent",
         discovery_agent: "DiscoveryAgent | None" = None,
-        tailer: "SessionTailer | None" = None,
+        turn_collector=None,  # Callable[[int], Awaitable[list[Turn]]]
         cfg: "Config | None" = None,
         on_connect=None,
         on_disconnect=None,
@@ -52,7 +64,7 @@ class WSClient:
         self._machine_id = machine_id
         self._probe_agent = probe_agent
         self._discovery_agent = discovery_agent
-        self._tailer = tailer
+        self._turn_collector = turn_collector
         self._cfg = cfg
         self._running = False
         self._on_connect = on_connect
@@ -216,6 +228,7 @@ class WSClient:
         from ghost_daemon.agents.activity_extractor import (
             build_beacon, extract_activity_signals,
         )
+        from ghost_daemon.approval.policy import load_policy
         while True:
             try:
                 await asyncio.sleep(_BEACON_INTERVAL)
@@ -223,13 +236,9 @@ class WSClient:
                 if not turns:
                     continue
                 signals = extract_activity_signals(turns, cwd=str(Path.cwd()))
-                # Content-free when policy would deny: strip intent_hint
-                from ghost_daemon.approval.policy import load_policy
-                from vantage.schemas import Channel
                 policy = load_policy(self._subscriber.subscriber_id, self._cfg.vantage_dir)
                 beacon = build_beacon(signals, self._developer_id, turn_count=len(turns))
-                if Channel.LIVE_PROBE not in policy.channels:
-                    beacon.intent_hint = ""
+                beacon = apply_beacon_policy(beacon, policy)
                 await ws.send(json.dumps({
                     "type": "intent_beacon",
                     "data": beacon.model_dump(mode="json"),
@@ -262,26 +271,14 @@ class WSClient:
                 logger.debug("Friction loop blip: %s", exc)
 
     async def _quick_tail(self, limit: int = 10) -> list:
-        """Grab the N newest turns across the configured session dirs."""
-        if self._cfg is None or self._tailer is None:
+        """Grab the N newest turns across all configured session sources."""
+        if self._cfg is None or self._turn_collector is None:
             return []
-        raw = []
-        for session_dir in self._cfg.resolved_session_dirs:
-            jsonl_files = sorted(
-                session_dir.rglob("*.jsonl"),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
-            for jsonl in jsonl_files[:3]:
-                try:
-                    raw.extend(await self._tailer.tail_recent(jsonl, n=limit))
-                    if len(raw) >= limit:
-                        break
-                except Exception:
-                    continue
-            if len(raw) >= limit:
-                break
-        return raw[:limit]
+        try:
+            all_turns = await self._turn_collector(limit_per_source=limit)
+            return all_turns[:limit]
+        except Exception:
+            return []
 
     @staticmethod
     def _minutes_since_commit() -> int:

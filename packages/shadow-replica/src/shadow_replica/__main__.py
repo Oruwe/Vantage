@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import datetime
+import ipaddress
 from pathlib import Path
 from typing import Annotated
 
 import typer
+from cryptography import x509
+from cryptography.x509.oid import NameOID
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 app = typer.Typer(name="shadow-replica", help="Vantage Shadow Replica — subscriber-side receiver.")
 
@@ -15,11 +21,16 @@ def serve(
     config: Annotated[str, typer.Option("--config")] = "",
     ssl_keyfile: Annotated[str, typer.Option("--ssl-keyfile", help="TLS private key (PEM). Use with --ssl-certfile to serve HTTPS.")] = "",
     ssl_certfile: Annotated[str, typer.Option("--ssl-certfile", help="TLS certificate (PEM). Use with --ssl-keyfile to serve HTTPS.")] = "",
+    log_format: Annotated[str, typer.Option("--log-format", help="Log format: json or text")] = "",
+    log_level: Annotated[str, typer.Option("--log-level", help="Log level: DEBUG, INFO, WARNING, ERROR")] = "",
+    log_file: Annotated[str, typer.Option("--log-file", help="Path to log file")] = "",
 ):
     """Start the shadow-replica receiver server."""
     import uvicorn
+    from pathlib import Path
     from shadow_replica import config as _cfg_mod
     from shadow_replica.app import build_app
+    from vantage.logging import setup_logging
 
     tls = _tls_options(ssl_keyfile, ssl_certfile)
     scheme = "https" if tls else "http"
@@ -28,6 +39,13 @@ def serve(
     cfg = _cfg_mod.load(cfg_path)
     cfg.bind_host = host
     cfg.bind_port = port
+
+    # Configure structured logging
+    setup_logging(
+        log_format=log_format or None,
+        log_level=log_level or None,
+        log_file=Path(log_file) if log_file else None,
+    )
 
     display_host = "localhost" if host in ("0.0.0.0", "127.0.0.1") else host
     typer.echo(f"Shadow replica starting on {scheme}://{host}:{port}")
@@ -67,6 +85,101 @@ def _tls_options(ssl_keyfile: str, ssl_certfile: str) -> dict[str, str]:
         if not Path(value).is_file():
             raise typer.BadParameter(f"{label}: file not found: {value}")
     return {"ssl_keyfile": ssl_keyfile, "ssl_certfile": ssl_certfile}
+
+
+@app.command("generate-ssl")
+def generate_ssl(
+    out_dir: Annotated[str, typer.Option("--out", "-o", help="Output directory for cert files")] = "",
+    cn: Annotated[str, typer.Option("--cn", help="Common Name (hostname) for the cert")] = "localhost",
+    days: Annotated[int, typer.Option("--days", help="Validity in days")] = 825,
+    overwrite: Annotated[bool, typer.Option("--overwrite", help="Overwrite existing files")] = False,
+):
+    """Generate a self-signed TLS certificate for local development.
+
+    Creates key.pem and cert.pem in the output directory (default: config dir).
+    Use with: shadow-replica serve --ssl-keyfile key.pem --ssl-certfile cert.pem
+
+    For production, use a real CA (Let's Encrypt, etc.) instead.
+    """
+    from shadow_replica import config as _cfg_mod
+
+    out = Path(out_dir) if out_dir else _cfg_mod._replica_config_dir()
+    out.mkdir(parents=True, exist_ok=True)
+
+    key_path = out / "key.pem"
+    cert_path = out / "cert.pem"
+
+    if key_path.exists() and not overwrite:
+        typer.echo(f"Key already exists: {key_path}. Use --overwrite to replace.", err=True)
+        raise typer.Exit(1)
+    if cert_path.exists() and not overwrite:
+        typer.echo(f"Cert already exists: {cert_path}. Use --overwrite to replace.", err=True)
+        raise typer.Exit(1)
+
+    # Generate RSA key
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    key_pem = key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    key_path.write_bytes(key_pem)
+    key_path.chmod(0o600)
+
+    # Build self-signed cert
+    subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    builder = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=days))
+        .add_extension(
+            x509.SubjectAlternativeName([
+                x509.DNSName("localhost"),
+                x509.DNSName(cn),
+                x509.IPAddress(ipaddress.IPv4Address("127.0.0.1")),
+                x509.IPAddress(ipaddress.IPv6Address("::1")),
+            ]),
+            critical=False,
+        )
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=True,
+                key_encipherment=True,
+                content_commitment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=False,
+                crl_sign=False,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        .add_extension(
+            x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]),
+            critical=False,
+        )
+        .add_extension(
+            x509.BasicConstraints(ca=False, path_length=None),
+            critical=True,
+        )
+    )
+    cert = builder.sign(key, hashes.SHA256())
+    cert_pem = cert.public_bytes(serialization.Encoding.PEM)
+    cert_path.write_bytes(cert_pem)
+
+    typer.echo(f"Generated TLS certificate:")
+    typer.echo(f"  Private key : {key_path}")
+    typer.echo(f"  Certificate : {cert_path}")
+    typer.echo(f"  Valid for   : {days} days (CN={cn})")
+    typer.echo(f"")
+    typer.echo(f"Start replica with:")
+    typer.echo(f"  shadow-replica serve --ssl-keyfile {key_path} --ssl-certfile {cert_path}")
 
 
 @app.command("import-dev")
@@ -129,7 +242,7 @@ def replica_status(
             model=cfg.embeddings.model,
             endpoint=cfg.embeddings.endpoint,
         ) if cfg.qdrant.enabled else None
-        store = ReceivedStore(qdrant_url=cfg.qdrant.url, embedder=embedder)
+        store = ReceivedStore(qdrant_url=cfg.qdrant.url, embedder=embedder, enabled=cfg.qdrant.enabled)
 
         typer.echo(f"  {'NAME':<22} {'DEVELOPER ID':<36} ARTIFACTS  LAST RECEIVED")
         typer.echo("  " + "─" * 80)
@@ -186,7 +299,7 @@ def replica_query(
         endpoint=cfg.embeddings.endpoint,
     ) if cfg.qdrant.enabled else None
 
-    store = ReceivedStore(qdrant_url=cfg.qdrant.url, embedder=embedder)
+    store = ReceivedStore(qdrant_url=cfg.qdrant.url, embedder=embedder, enabled=cfg.qdrant.enabled)
 
     # Build LLM wrapper the same way app.py does
     llm = None
@@ -242,6 +355,51 @@ def replica_query(
             typer.echo(f"  • {atype} from {dev} on {when}")
 
 
+@app.command("openapi")
+def openapi(
+    config: Annotated[str, typer.Option("--config")] = "",
+    output: Annotated[str, typer.Option("--output", "-o", help="Output file path (stdout if omitted)")] = "",
+    format: Annotated[str, typer.Option("--format", "-f", help="Output format: json or yaml")] = "json",
+):
+    """Export the OpenAPI specification for the shadow-replica API.
+
+    The spec is generated from the FastAPI app's route definitions.
+    Use --format yaml for YAML output.
+
+    Examples:
+      shadow-replica openapi -o openapi.json
+      shadow-replica openapi -f yaml > openapi.yaml
+    """
+    import json
+    from pathlib import Path as _Path
+    from shadow_replica import config as _cfg_mod
+    from shadow_replica.app import build_app
+
+    cfg_path = _Path(config) if config else None
+    cfg = _cfg_mod.load(cfg_path)
+
+    app = build_app(cfg)
+
+    spec = app.openapi()
+
+    if format.lower() == "yaml":
+        try:
+            import yaml
+        except ImportError:
+            typer.echo("PyYAML not installed. Run: pip install pyyaml", err=True)
+            raise typer.Exit(1)
+        content = yaml.dump(spec, sort_keys=False, allow_unicode=True)
+    else:
+        content = json.dumps(spec, indent=2, ensure_ascii=False)
+
+    if output:
+        out_path = _Path(output)
+        out_path.write_text(content, encoding="utf-8")
+        typer.echo(f"OpenAPI spec written to {out_path}")
+    else:
+        typer.echo(content)
+
+
 def main():
     import sys
     for _stream in (sys.stdout, sys.stderr):
@@ -250,6 +408,85 @@ def main():
         except (AttributeError, OSError):
             pass
     app()
+
+
+@app.command("backup")
+def backup(
+    out: Annotated[str, typer.Option("--out", "-o", help="Output directory for backup archive")] = "",
+    no_archive: Annotated[bool, typer.Option("--no-archive", help="Keep backup as directory instead of .tar.gz")] = False,
+    config: Annotated[str, typer.Option("--config")] = "",
+):
+    """Create a complete backup of shadow-replica state (SQLite + Qdrant).
+
+    The backup includes:
+      - chat_memory.db (manager agent conversations)
+      - Qdrant collection (vantage_received - all received artifacts)
+
+    Output is a timestamped .tar.gz archive by default.
+    """
+    from pathlib import Path as _Path
+    from shadow_replica import config as _cfg_mod
+    from shadow_replica.storage.received_store import ReceivedStore
+    from shadow_replica.models.embedder import Embedder
+    from shadow_replica.storage.backup import backup_all
+
+    cfg = _cfg_mod.load(_Path(config) if config else None)
+
+    out_dir = _Path(out) if out else _cfg_mod._replica_config_dir()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    embedder = Embedder(
+        provider=cfg.embeddings.provider,
+        model=cfg.embeddings.model,
+        endpoint=cfg.embeddings.endpoint,
+    ) if cfg.qdrant.enabled else None
+    received_store = ReceivedStore(qdrant_url=cfg.qdrant.url, embedder=embedder, enabled=cfg.qdrant.enabled)
+
+    archive_path = backup_all(
+        sqlite_db=cfg.config_dir / "chat_memory.db",
+        received_store=received_store,
+        out_dir=out_dir,
+        archive=not no_archive,
+    )
+    typer.echo(f"Backup complete: {archive_path}")
+
+
+@app.command("restore")
+def restore(
+    source: Annotated[str, typer.Argument(help="Path to backup archive (.tar.gz) or backup directory")],
+    config: Annotated[str, typer.Option("--config")] = "",
+    work_dir: Annotated[str, typer.Option("--work-dir", "-w", help="Temporary directory for extraction")] = "",
+):
+    """Restore shadow-replica state from a backup.
+
+    The backup can be a .tar.gz archive or an extracted backup directory.
+    This will overwrite the current chat_memory.db and Qdrant collection.
+    """
+    from pathlib import Path as _Path
+    from shadow_replica import config as _cfg_mod
+    from shadow_replica.storage.received_store import ReceivedStore
+    from shadow_replica.models.embedder import Embedder
+    from shadow_replica.storage.backup import restore_all
+
+    cfg = _cfg_mod.load(_Path(config) if config else None)
+
+    src = _Path(source)
+    work = _Path(work_dir) if work_dir else (cfg.config_dir / "restore_tmp")
+
+    embedder = Embedder(
+        provider=cfg.embeddings.provider,
+        model=cfg.embeddings.model,
+        endpoint=cfg.embeddings.endpoint,
+    ) if cfg.qdrant.enabled else None
+    received_store = ReceivedStore(qdrant_url=cfg.qdrant.url, embedder=embedder, enabled=cfg.qdrant.enabled)
+
+    restore_all(
+        source=src,
+        sqlite_db=cfg.config_dir / "chat_memory.db",
+        received_store=received_store,
+        work_dir=work,
+    )
+    typer.echo("Restore complete")
 
 
 if __name__ == "__main__":

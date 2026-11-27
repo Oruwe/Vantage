@@ -20,7 +20,6 @@ from ghost_daemon.redaction.scrubber import scrub
 if TYPE_CHECKING:
     from ghost_daemon.config import Config
     from ghost_daemon.models.registry import LLMProvider
-    from ghost_daemon.watchers.session_tail import SessionTailer
 
 logger = logging.getLogger(__name__)
 
@@ -30,11 +29,11 @@ class DiscoveryAgent:
         self,
         cfg: "Config",
         llm: "LLMProvider | None",
-        tailer: "SessionTailer",
+        turn_collector,  # Callable[[int], Awaitable[list[Turn]]]
     ) -> None:
         self._cfg = cfg
         self._llm = llm
-        self._tailer = tailer
+        self._turn_collector = turn_collector
 
     async def answer(self, prompt: str, subscriber_id: str) -> dict:
         """Return a compact dict ready to serialize into a DISCOVERY_RESPONSE envelope."""
@@ -66,25 +65,10 @@ class DiscoveryAgent:
         }
 
     async def _collect_turns(self, limit: int = 12) -> list[Turn]:
-        raw_turns: list[Turn] = []
-        for session_dir in self._cfg.resolved_session_dirs:
-            jsonl_files = sorted(
-                session_dir.rglob("*.jsonl"),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
-            for jsonl in jsonl_files[:3]:
-                try:
-                    turns = await self._tailer.tail_recent(jsonl, n=limit)
-                    raw_turns.extend(turns)
-                    if len(raw_turns) >= limit:
-                        break
-                except Exception:
-                    continue
-            if len(raw_turns) >= limit:
-                break
+        all_turns = await self._turn_collector(limit_per_source=limit)
+        raw_turns = all_turns[:limit]
         scrubbed: list[Turn] = []
-        for t in raw_turns[:limit]:
+        for t in raw_turns:
             rc = scrub(f"[{t.role}] {t.content_excerpt}")
             scrubbed.append(Turn(
                 role=t.role,

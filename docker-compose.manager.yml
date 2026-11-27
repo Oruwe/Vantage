@@ -1,0 +1,58 @@
+version: "3.8"
+
+# Vantage Shadow Replica — Manager-side only
+# Run: docker compose -f docker-compose.manager.yml up -d
+# Access: http://localhost:7475 (dashboard), http://localhost:7475/health
+
+services:
+  replica:
+    build:
+      context: ..
+      dockerfile: packages/shadow-replica/Dockerfile
+    container_name: vantage-replica
+    ports:
+      - "7475:7475"
+    volumes:
+      - replica-data:/home/vantage/.vantage-replica
+    environment:
+      - VANTAGE_OTEL_ENABLED=0
+      - VANTAGE_LOG_FORMAT=json
+      - VANTAGE_LOG_LEVEL=INFO
+    healthcheck:
+      test: ["CMD", "python", "-c", "import httpx; httpx.get('http://127.0.0.1:7475/health', timeout=3).raise_for_status()"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    restart: unless-stopped
+
+  # Optional: Qdrant for vector search
+  qdrant:
+    image: qdrant/qdrant:v1.12.0
+    container_name: vantage-qdrant
+    ports:
+      - "6333:6333"
+    volumes:
+      - qdrant-data:/qdrant/storage
+    restart: unless-stopped
+    profiles: ["with-qdrant"]
+
+  # Optional: Ollama for embeddings
+  ollama:
+    image: ollama/ollama:0.5.0
+    container_name: vantage-ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama-data:/root/.ollama
+    restart: unless-stopped
+    profiles: ["with-ollama"]
+
+volumes:
+  replica-data:
+  qdrant-data:
+  ollama-data:
+
+networks:
+  default:
+    name: vantage-manager

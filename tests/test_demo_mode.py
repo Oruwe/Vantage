@@ -12,6 +12,7 @@ import hashlib
 import hmac as _hmac
 import json
 import secrets
+import time as _time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -108,6 +109,7 @@ def _signed_headers(body: bytes) -> dict:
     return {
         "Authorization": f"Bearer {SUB_TOKEN}",
         "X-Vantage-Signature": sig,
+        "X-Vantage-Timestamp": str(int(_time.time())),
         "Content-Type": "application/json",
     }
 
@@ -124,7 +126,6 @@ def test_digest_scrubs_then_replica_receives(demo_env):
     from ghost_daemon.models.registry import build_from_config
     from ghost_daemon.storage.sqlite_store import SQLiteStore
     from ghost_daemon.watchers.project_map import ProjectMap
-    from ghost_daemon.watchers.session_tail import SessionTailer
 
     gc.sqlite_path.parent.mkdir(parents=True, exist_ok=True)
     gc.state_dir.mkdir(parents=True, exist_ok=True)
@@ -133,9 +134,18 @@ def test_digest_scrubs_then_replica_receives(demo_env):
     llm = build_from_config(gc)
     assert llm.model_id == "mock"
 
-    tailer = SessionTailer(gc.state_dir)
     project_map = ProjectMap(gc)
-    agent = DigestAgent(gc, llm, project_map, tailer)
+    # Use a simple turn collector that reads from the seeded session directory
+    async def _collect_turns(limit_per_source=60):
+        from ghost_daemon.watchers.session_tail import SessionTailer
+        tailer = SessionTailer(gc.state_dir)
+        turns = []
+        for session_dir in gc.resolved_session_dirs:
+            for jsonl in session_dir.rglob("*.jsonl"):
+                turns.extend(await tailer.tail_recent(jsonl, n=limit_per_source))
+        return turns
+
+    agent = DigestAgent(gc, llm, project_map, _collect_turns)
 
     # Point the agent at a period that covers "now" so the seeded turns fall
     # inside the digest window.

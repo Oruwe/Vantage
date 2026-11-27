@@ -263,21 +263,23 @@ def test_qdrant_op_duration_series_is_registered() -> None:
 
 
 def test_agent_tool_invoke_records_latency_and_counter() -> None:
-    from shadow_replica.agent import tools as toolmod
+    from shadow_replica.agent.tools import get_registry, Tool
 
-    tool = toolmod.Tool(
+    registry = get_registry()
+    tool = Tool(
         name="perf_test_tool",
         description="noop",
         input_schema={"type": "object"},
         handler=lambda ctx, args: _noop_handler(),
     )
-    toolmod._TOOL_DEFS.append(tool)
+    registry.register(tool)
 
     try:
         before = _counter_sum(
             agent_tool_calls_total, tool_name="perf_test_tool", outcome="ok",
         )
-        asyncio.run(toolmod.invoke(None, "perf_test_tool", {}))  # type: ignore[arg-type]
+        import asyncio
+        asyncio.run(registry.invoke(None, "perf_test_tool", {}))  # type: ignore[arg-type]
         after = _counter_sum(
             agent_tool_calls_total, tool_name="perf_test_tool", outcome="ok",
         )
@@ -287,34 +289,36 @@ def test_agent_tool_invoke_records_latency_and_counter() -> None:
         )
         assert dur >= 1
     finally:
-        toolmod._TOOL_DEFS.remove(tool)
+        registry.unregister("perf_test_tool")
 
 
 def test_agent_tool_invoke_records_errors() -> None:
-    from shadow_replica.agent import tools as toolmod
+    from shadow_replica.agent.tools import get_registry, Tool
 
     async def _raises(ctx, args):
         raise ValueError("deliberate")
 
-    tool = toolmod.Tool(
+    registry = get_registry()
+    tool = Tool(
         name="perf_bad_tool",
         description="raises",
         input_schema={"type": "object"},
         handler=_raises,
     )
-    toolmod._TOOL_DEFS.append(tool)
+    registry.register(tool)
     try:
         before = _counter_sum(
             agent_tool_calls_total, tool_name="perf_bad_tool", outcome="error",
         )
-        result = asyncio.run(toolmod.invoke(None, "perf_bad_tool", {}))  # type: ignore[arg-type]
+        import asyncio
+        result = asyncio.run(registry.invoke(None, "perf_bad_tool", {}))  # type: ignore[arg-type]
         assert "error" in result
         after = _counter_sum(
             agent_tool_calls_total, tool_name="perf_bad_tool", outcome="error",
         )
         assert after - before == 1
     finally:
-        toolmod._TOOL_DEFS.remove(tool)
+        registry.unregister("perf_bad_tool")
 
 
 async def _noop_handler() -> dict:
@@ -384,12 +388,12 @@ def test_replica_metrics_endpoint_exposes_new_series(tmp_path, monkeypatch) -> N
     from shadow_replica.app import build_app
 
     monkeypatch.setattr(cfgmod, "_replica_config_dir", lambda: tmp_path)
-    cfg = cfgmod.ReplicaConfig(replica_id="perf-test")
+    cfg = cfgmod.ReplicaConfig(replica_id="perf-test", manager_token="vsm_test")
     app = build_app(cfg)
     with TestClient(app) as c:
         # Drive at least one request so the histogram has data.
         c.get("/health")
-        r = c.get("/metrics")
+        r = c.get("/metrics", headers={"Authorization": "Bearer vsm_test"})
 
     assert r.status_code == 200
     body = r.text
@@ -512,7 +516,6 @@ def test_timeline_router_increments_counter(tmp_path, monkeypatch) -> None:
             headers={
                 "Authorization": "Bearer vsub_tl_test",
                 "X-Vantage-Developer-Id": "dev-tl",
-                "X-Vantage-Signature": "sha256=" + _hmac_hex(b"", "vsub_tl_test"),
             },
         )
     after = _counter_sum(timeline_requests, developer_id="dev-tl")

@@ -11,6 +11,7 @@ import hashlib
 import hmac as _hmac
 import json
 import secrets
+import time as _time
 from datetime import datetime, timezone
 
 import pytest
@@ -67,6 +68,7 @@ def _signed_headers(body: bytes) -> dict:
     return {
         "Authorization": f"Bearer {DEV_SUB_TOKEN}",
         "X-Vantage-Signature": sig,
+        "X-Vantage-Timestamp": str(int(_time.time())),
         "Content-Type": "application/json",
     }
 

@@ -1,21 +1,41 @@
 from __future__ import annotations
 
-import time
 
 import anthropic as _sdk
 
 from ghost_daemon.metrics import (
-    embedder_duration_seconds, llm_call_duration_seconds, llm_calls_total,
+    embedder_duration_seconds, llm_calls_total,
     llm_tokens_total,
 )
 from ghost_daemon.models.providers._keychain import resolve_api_key
+from vantage.retry import with_retry, RetryPolicy
 
 
 class AnthropicProvider:
-    def __init__(self, model: str, api_key_env: str = "ANTHROPIC_API_KEY") -> None:
+    def __init__(
+        self,
+        model: str,
+        api_key_env: str = "ANTHROPIC_API_KEY",
+        retry_policy: RetryPolicy | None = None,
+    ) -> None:
         api_key = resolve_api_key(api_key_env)
         self._client = _sdk.AsyncAnthropic(api_key=api_key)
         self._model = model
+        self._retry_policy = retry_policy or RetryPolicy(
+            max_attempts=3,
+            base_delay=1.0,
+            max_delay=30.0,
+            jitter=0.2,
+            retry_exceptions=(
+                ConnectionError,
+                TimeoutError,
+                IOError,
+                _sdk.APIConnectionError,
+                _sdk.APITimeoutError,
+                _sdk.InternalServerError,
+                _sdk.RateLimitError,
+            ),
+        )
 
     @property
     def model_id(self) -> str:
@@ -23,8 +43,8 @@ class AnthropicProvider:
 
     async def complete(self, messages: list[dict], *, max_tokens: int = 600) -> str:
         provider, model, operation = "anthropic", self._model, "messages.create"
-        t0 = time.monotonic()
-        try:
+
+        async def _call() -> str:
             response = await self._client.messages.create(
                 model=model,
                 max_tokens=max_tokens,
@@ -42,15 +62,8 @@ class AnthropicProvider:
                 provider=provider, model=model, operation=operation, outcome="ok",
             ).inc()
             return response.content[0].text  # type: ignore[union-attr]
-        except Exception:
-            llm_calls_total.labels(
-                provider=provider, model=model, operation=operation, outcome="error",
-            ).inc()
-            raise
-        finally:
-            llm_call_duration_seconds.labels(
-                provider=provider, model=model, operation=operation,
-            ).observe(time.monotonic() - t0)
+
+        return await with_retry(_call, policy=self._retry_policy)
 
     async def embed(self, text: str) -> list[float]:
         # Anthropic doesn't expose a first-party embedding API yet; return a

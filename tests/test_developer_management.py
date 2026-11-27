@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import json
 import tempfile
+import time as _time
 from pathlib import Path
 
 import pytest
@@ -189,6 +190,7 @@ def test_added_dev_can_push_without_restart(client):
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
             "X-Vantage-Signature": sig,
+            "X-Vantage-Timestamp": str(int(_time.time())),
         },
     )
     # The receive endpoint returns 201 Created on success; 401 would mean our

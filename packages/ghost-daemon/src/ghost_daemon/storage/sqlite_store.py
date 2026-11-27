@@ -6,6 +6,9 @@ from pathlib import Path
 from typing import Any
 
 from sqlmodel import Field, Session, SQLModel, create_engine, select
+from sqlalchemy.pool import QueuePool
+
+from ghost_daemon.storage.migrations import migrate
 
 
 class DigestDraftRow(SQLModel, table=True):
@@ -25,9 +28,25 @@ class DigestDraftRow(SQLModel, table=True):
 
 
 class SQLiteStore:
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, pool_size: int = 5, max_overflow: int = 10) -> None:
         db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._engine = create_engine(f"sqlite:///{db_path}", echo=False)
+        # Run migrations (idempotent) before creating SQLModel tables.
+        migrate(db_path)
+        # Use connection pooling for better concurrency on Windows.
+        # SQLite with WAL mode + connection pooling = better parallel test performance.
+        self._engine = create_engine(
+            f"sqlite:///{db_path}",
+            echo=False,
+            poolclass=QueuePool,
+            pool_size=pool_size,
+            max_overflow=max_overflow,
+            pool_pre_ping=True,
+            connect_args={
+                "check_same_thread": False,
+                "timeout": 30,
+                "isolation_level": None,  # autocommit mode
+            },
+        )
         SQLModel.metadata.create_all(self._engine)
 
     def save_draft(self, draft_id: str, developer_id: str, artifact_type: str,

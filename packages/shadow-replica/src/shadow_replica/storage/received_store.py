@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
 from shadow_replica.metrics import qdrant_op_duration_seconds
+from vantage.qdrant_versioning import ensure_collections
 
 if TYPE_CHECKING:
     from shadow_replica.models.embedder import Embedder
@@ -39,19 +40,28 @@ class ReceivedStore:
     whatever arrived before the outage.
 
     Semantic search is available via `semantic_search()` when Qdrant is up.
+
+    Uses a shared QdrantClient with HTTP connection pooling for efficiency.
     """
 
     def __init__(
         self,
         qdrant_url: str = "http://localhost:6333",
         embedder: "Embedder | None" = None,
+        migrate_on_startup: bool = True,
+        enabled: bool = True,
+        pool_size: int = 10,
     ) -> None:
         self._url = qdrant_url
         self._embedder = embedder
         self._client: object | None = None
         self._qdrant_ok = False
         self._fallback: list[ReceivedArtifactRow] = []
-        self._ensure_client()
+        self._migrate_on_startup = migrate_on_startup
+        self._enabled = enabled
+        self._pool_size = pool_size
+        if enabled:
+            self._ensure_client()
 
     # ── Connection ─────────────────────────────────────────────────────────────
 
@@ -60,17 +70,26 @@ class ReceivedStore:
             return True
         try:
             from qdrant_client import QdrantClient
-            from qdrant_client.models import Distance, VectorParams
+            import httpx
 
-            client = QdrantClient(url=self._url, timeout=5)
-            existing = {c.name for c in client.get_collections().collections}
-            if _COLLECTION not in existing:
-                client.create_collection(
-                    collection_name=_COLLECTION,
-                    vectors_config=VectorParams(size=_VECTOR_SIZE, distance=Distance.COSINE),
-                )
+            # Use HTTP connection pooling for better performance
+            limits = httpx.Limits(max_connections=self._pool_size, max_keepalive_connections=self._pool_size)
+            client = QdrantClient(
+                url=self._url,
+                timeout=5,
+                http_client=httpx.AsyncClient(limits=limits) if hasattr(httpx, 'AsyncClient') else None,
+            )
             self._client = client
             self._qdrant_ok = True
+
+            # Ensure collection exists and is at correct version
+            if self._migrate_on_startup:
+                results = ensure_collections(client, [_COLLECTION])
+                if not results.get(_COLLECTION, False):
+                    logger.warning("Collection %s migration failed", _COLLECTION)
+                    self._qdrant_ok = False
+                    return False
+
             return True
         except Exception as exc:
             logger.warning("Qdrant unavailable (%s) — using in-memory fallback", exc)

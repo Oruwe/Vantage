@@ -18,7 +18,6 @@ from ghost_daemon.approval.policy import load_policy
 from ghost_daemon.config import Config
 from ghost_daemon.models.registry import LLMProvider
 from ghost_daemon.redaction.scrubber import scrub
-from ghost_daemon.watchers.session_tail import SessionTailer
 
 if TYPE_CHECKING:
     from ghost_daemon.storage.sqlite_store import SQLiteStore
@@ -39,12 +38,12 @@ class ProbeAgent:
         self,
         cfg: Config,
         llm: LLMProvider,
-        tailer: SessionTailer,
+        turn_collector,  # Callable[[int], Awaitable[list[Turn]]]
         store: "SQLiteStore | None" = None,
     ) -> None:
         self._cfg = cfg
         self._llm = llm
-        self._tailer = tailer
+        self._turn_collector = turn_collector
         self._store = store
 
     async def run(self, request: ProbeRequest) -> ProbeResponse:
@@ -183,6 +182,21 @@ class ProbeAgent:
 
     # ── Policy gating ─────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _repo_matches(hint: str, entry: str) -> bool:
+        """Segment-aware repo match.
+
+        The old check used ``entry in hint``, which let ``"secret"`` match
+        ``"not-secret-repo"``. Match on path-segment boundaries instead so
+        ``"acme/payments"`` still matches the entry ``"payments"`` but
+        ``"not-secret-repo"`` does not match ``"secret"``.
+        """
+        h = hint.strip().lower().strip("/")
+        e = entry.strip().lower().strip("/")
+        if not h or not e:
+            return False
+        return h == e or h.endswith("/" + e) or h.startswith(e + "/") or f"/{e}/" in f"/{h}/"
+
     def _check_policy(self, policy, request: ProbeRequest) -> PolicyDecision:
         if Channel.LIVE_PROBE not in policy.channels:
             return PolicyDecision.DENIED_BY_POLICY
@@ -200,12 +214,23 @@ class ProbeAgent:
                 return PolicyDecision.DENIED_BY_POLICY
 
         hint = request.repo_hint.lower()
-        if policy.probe_repos_allow and hint:
-            if not any(r.lower() in hint for r in policy.probe_repos_allow):
+
+        # Allowlist fails closed: if the developer restricted probes to a set
+        # of repos, a probe that doesn't name a repo cannot be proven to be in
+        # that set, so it must be denied. (Previously an empty hint skipped the
+        # check entirely and returned ALLOWED.)
+        if policy.probe_repos_allow:
+            if not hint:
+                return PolicyDecision.DENIED_BY_POLICY
+            if not any(self._repo_matches(hint, r) for r in policy.probe_repos_allow):
                 return PolicyDecision.DENIED_BY_POLICY
 
-        if policy.probe_repos_deny and hint:
-            if any(r.lower() in hint for r in policy.probe_repos_deny):
+        # Denylist also fails closed on an empty hint: we cannot prove the
+        # probe isn't about a denied repo.
+        if policy.probe_repos_deny:
+            if not hint:
+                return PolicyDecision.DENIED_BY_POLICY
+            if any(self._repo_matches(hint, r) for r in policy.probe_repos_deny):
                 return PolicyDecision.DENIED_BY_POLICY
 
         return PolicyDecision.ALLOWED
@@ -213,26 +238,12 @@ class ProbeAgent:
     # ── Session snapshot ──────────────────────────────────────────────────────
 
     async def _collect_snapshot(self) -> SessionSnapshot:
-        raw_turns = []
-        for session_dir in self._cfg.resolved_session_dirs:
-            jsonl_files = sorted(
-                session_dir.rglob("*.jsonl"),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
-            for jsonl in jsonl_files[:5]:
-                try:
-                    turns = await self._tailer.tail_recent(jsonl, n=15)
-                    raw_turns.extend(turns)
-                    if len(raw_turns) >= 30:
-                        break
-                except Exception:
-                    continue
-            if len(raw_turns) >= 30:
-                break
+        # Collect turns from all sources
+        all_turns = await self._turn_collector(limit_per_source=15)
+        raw_turns = all_turns[:30]
 
         scrubbed: list[Turn] = []
-        for t in raw_turns[:30]:
+        for t in raw_turns:
             rc = scrub(f"[{t.role}] {t.content_excerpt}")
             scrubbed.append(Turn(
                 role=t.role,

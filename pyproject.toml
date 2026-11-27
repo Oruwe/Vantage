@@ -33,14 +33,75 @@ members = [
 dev = [
     "pytest>=8.0.0",
     "pytest-xdist>=3.6.0",
+    "pytest-asyncio>=0.23.0",
+    "pytest-cov>=5.0.0",
     "ruff>=0.9.0",
+    "freezegun>=1.5.0",
+    "httpx>=0.28.0",
 ]
 
-[tool.pytest.ini_options]
+[project.optional-dependencies]
+observability = [
+    "loki-client>=0.0.2",
+    "opentelemetry-exporter-otlp>=1.0.0",
+    "opentelemetry-instrumentation-fastapi>=0.40.0",
+    "opentelemetry-instrumentation-httpx>=0.40.0",
+]
+
+[tool.pytest]
 testpaths = ["tests"]
 # Run the dev-loop suite in parallel across cores. Override with `-p no:xdist`
 # when a test genuinely needs serial execution.
-addopts = "-n auto --dist=loadfile"
+# Windows: SQLite file locking forces serial for some tests; use `-n 0` or marker.
+addopts = ["-n", "auto", "--dist=loadfile", "--tb=short"]
+asyncio_mode = "auto"
+pythonpath = ["src"]
+markers = [
+    "unit: Fast pure-logic tests, no I/O (default)",
+    "integration: Real components wired together, TestClient, in-memory DBs",
+    "e2e: Full process + network, real daemons, real HTTP (slow)",
+    "contract: Pins public HTTP/CLI surface",
+    "slow: Integration tests with real I/O or long waits",
+    "real_backends: Test wants real Qdrant/Ollama/remote endpoints",
+    "llm_eval: Test calls real LLM endpoint (costs $)",
+    "serial: Must run serially (Windows SQLite locking)",
+]
+
+[tool.coverage.run]
+source = [
+    "src/vantage",
+    "packages/ghost-daemon/src/ghost_daemon",
+    "packages/shadow-replica/src/shadow_replica",
+    "packages/employer-voice/src/employer_voice",
+]
+omit = [
+    "*/tests/*",
+    "*/test_*.py",
+    "*/conftest.py",
+    "*/__main__.py",
+    "*/migrations.py",
+    "*/demo_mode.py",
+]
+parallel = true
+concurrency = ["thread", "multiprocessing"]
+branch = true
+
+[tool.coverage.report]
+exclude_lines = [
+    "pragma: no cover",
+    "def __repr__",
+    "raise AssertionError",
+    "raise NotImplementedError",
+    "if __name__ == .__main__.:",
+    "if TYPE_CHECKING:",
+]
+fail_under = 55
+precision = 2
+show_missing = true
+skip_covered = false
+
+[tool.coverage.html]
+directory = "htmlcov"
 
 [tool.ruff]
 line-length = 100
@@ -48,3 +109,8 @@ target-version = "py314"
 
 [tool.ruff.lint]
 select = ["E9", "F401", "F811", "F821"]
+ignore = []
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S101", "F401", "F811", "E402", "F403", "F405"]
+"tests/evals/**/*.py" = ["S101", "F401", "F811", "E402", "F403", "F405"]

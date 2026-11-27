@@ -16,7 +16,6 @@ from ghost_daemon.models.registry import LLMProvider
 from ghost_daemon.redaction.scrubber import scrub
 from ghost_daemon.storage.qdrant_store import QdrantStore
 from ghost_daemon.watchers.project_map import ProjectMap
-from ghost_daemon.watchers.session_tail import SessionTailer
 
 logger = logging.getLogger(__name__)
 
@@ -57,14 +56,14 @@ class DigestAgent:
         cfg: Config,
         llm: LLMProvider,
         project_map: ProjectMap,
-        tailer: SessionTailer,
+        turn_collector,  # Callable[[int], Awaitable[list[Turn]]]
         qdrant: QdrantStore | None = None,
         edits: EditDiffStore | None = None,
     ) -> None:
         self._cfg = cfg
         self._llm = llm
         self._project_map = project_map
-        self._tailer = tailer
+        self._turn_collector = turn_collector
         self._qdrant = qdrant
         self._edits = edits
         self._graph = self._build()
@@ -118,22 +117,17 @@ class DigestAgent:
         repo_paths: list[str] = []
         raw_turns: list[dict] = []
 
-        for session_dir in self._cfg.resolved_session_dirs:
-            for jsonl in session_dir.rglob("*.jsonl"):
-                try:
-                    turns = await self._tailer.tail_recent(jsonl, n=60)
-                except Exception as exc:
-                    logger.warning("Could not tail %s: %s", jsonl.name, exc)
-                    continue
+        # Collect turns from all sources (JSONL, Open Code, Aider)
+        all_turns = await self._turn_collector(limit_per_source=60)
 
-                in_window = [
-                    t for t in turns
-                    if t.timestamp is None
-                    or (period_start.replace(tzinfo=None) <= t.timestamp.replace(tzinfo=None) <= period_end.replace(tzinfo=None))
-                ]
-                if in_window:
-                    raw_turns.extend(t.model_dump() for t in in_window)
-                    repo_paths.append(str(jsonl))
+        # Filter turns by time window
+        in_window = [
+            t for t in all_turns
+            if t.timestamp is None
+            or (period_start.replace(tzinfo=None) <= t.timestamp.replace(tzinfo=None) <= period_end.replace(tzinfo=None))
+        ]
+        if in_window:
+            raw_turns.extend(t.model_dump() for t in in_window)
 
         # Git commits in window
         git_context = _collect_git_commits(period_start, period_end, repo_filter)
